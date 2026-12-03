@@ -30,3 +30,7 @@ bin
 Deliveroo.js
 
 *.pdf
+# Local planning docs (agent skills: issue tracker, glossary, ADRs)
+.scratch/
+docs/
+GLOSSARY.md

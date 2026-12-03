@@ -1,11 +1,16 @@
 import "dotenv/config";
 import { DjsConnect } from "@unitn-asa/deliveroo-js-sdk/client";
+import { stats } from "./stats.js";
 
 /**
  * BDI agent for the first challenge.
  * Forked from lab4-ControlLoopIntentionRevision/intention_revision.js
  *
  * Usage: node challenge1/agent.js [revise|replace|queue]   (default: revise)
+ * Env: DEBUG=1 logs every deliberation step; a STATS line is printed every 5 s regardless (see stats.js).
+ *      PIPELINE=auto (default) pipelines steps when there is network latency, PIPELINE=1 always, 0 never (see PathMove).
+ *      KEEP_COLLECTING=0 delivers after every pickup instead of collecting more near the spawners (see keepCollecting).
+ *      SPOT_MODE=stand / explore forces waiting on spots / exploring; auto (default) decides per map (see standOnSpots).
  *
  * Changes w.r.t. the lab4 agent:
  * - capacity -1 means infinite (it used to disable pickups)
@@ -18,9 +23,22 @@ import { DjsConnect } from "@unitn-asa/deliveroo-js-sdk/client";
  *   (corridor, doorway) cost much more, and a crate is never left stuck on a bottleneck.
  *   Crates are assumed on their '5!' spawn tiles until seen otherwise.
  * - no blind (map-ignoring) fallback move
+ * - blocked targets (reachable only through opponents) are given up after 2 sensing events and not chosen
+ *   again for a few seconds; no id-based giving way, other teams' agents do not reciprocate
+ * - with nothing to do, options are generated again even without sensing events
+ * - paths cost more next to opponents and in corridors with one inside: a short detour beats queueing
+ * - explore avoids spawners an opponent is closer to
+ * - with network latency, the next step is sent before the previous one is acknowledged, to hide the round trip
+ * - with nothing worth taking, waits on a spot with many spawners in sight, near delivery and away from opponents,
+ *   on maps where parcels spawn in sight of a spot often enough; explores otherwise
+ * - without parcel decay, keeps collecting before delivering (carrying is free)
+ *   (docs/adr/0001-pipeline-steps-to-hide-round-trip.md)
  */
 
 const socket = DjsConnect();
+
+/** Per-iteration logs, only with DEBUG=1 */
+const debug = process.env.DEBUG ? console.log : () => {};
 
 /** @type { function ({x:number, y:number}, {x:number, y:number}): number } */
 function distance({ x: x1, y: y1 }, { x: x2, y: y2 }) {
@@ -45,10 +63,16 @@ const MOVES = [
 const SWITCH_MARGIN = 10;
 /** Remembered agents are forgotten after this many ms */
 const AGENT_MEMORY_MS = 2000;
-/** Sensing events to wait when the only path is blocked by other agents */
-const BLOCKED_WAIT_SENSINGS = 10;
-/** Max steps backed out of a bottleneck to let another agent pass */
-const MAKE_WAY_MAX_STEPS = 8;
+/** Sensing events to wait when the only path is blocked by other agents, before giving up on the target */
+const BLOCKED_WAIT_SENSINGS = 2;
+/** A blocked target is not chosen again for this long (see GLOSSARY.md: blocked target) */
+const BLOCKED_COOLDOWN_MS = 2500;
+/** Extra path cost of a congested tile: next to an opponent, or in a corridor with one (see congestion()) */
+const CONGESTION_COST = 3;
+/** How far along a corridor an opponent inside it congests the tiles */
+const CONGESTION_CORRIDOR_TILES = 8;
+/** Explore score multiplier of a spawner an opponent is closer to than me */
+const EXPLORE_OPPONENT_CLOSER_FACTOR = 0.25;
 /** Extra cost of pushing a crate: free paths are preferred, crates are moved only when it pays off */
 const PUSH_COST = 2;
 /** Extra cost of pushing a crate onto a bottleneck (corridor, doorway), where it blocks the way: a detour is usually better */
@@ -87,6 +111,10 @@ const game = {
   observationDistance: 5,
   /** measured ms per step, including network latency (updated by move()) */
   stepMs: 500,
+  /** ms between two parcel spawns (on one of the spawner tiles, at random) */
+  parcelGenMs: 2000,
+  /** mean reward of a new parcel */
+  rewardAvg: 30,
 };
 
 /** @type { Record<string, number> } */
@@ -102,7 +130,11 @@ socket.onConfig((config) => {
   game.capacity = capacity == null || capacity < 0 ? Infinity : capacity;
   game.observationDistance = player?.observation_distance ?? 5;
   if (player?.movement_duration) game.stepMs = player.movement_duration;
-  console.log("config: player", JSON.stringify(player), "| decay every", game.decayMs, "ms");
+  const generation = parcelOptions?.generation_event;
+  game.parcelGenMs = generation == "frame" ? Number(config.CLOCK) : (CLOCK_MS[generation] ?? 2000);
+  game.rewardAvg = parcelOptions?.reward_avg ?? 30;
+  console.log("config: player", JSON.stringify(player), "| decay every", game.decayMs, "ms | a parcel every", game.parcelGenMs, "ms");
+  recomputeSpots(); // the sight radius may have changed
 });
 
 /** Points lost by each carried parcel for every step I take */
@@ -152,6 +184,7 @@ socket.onMap((width, height, mapTiles) => {
   for (const t of mapTiles) if (String(t.type) == "5!") crates.add(key(t));
   recomputeCrateTiles();
   recomputeToDelivery();
+  recomputeSpots();
   const unreachable = spawnerTiles.filter((t) => !toDelivery.has(key(t))).length;
   console.log(
     "steps to delivery from spawners:",
@@ -167,6 +200,7 @@ socket.onTile((t) => {
   spawnerTiles = Array.from(tiles).filter(([, type]) => type == "1").map(([k]) => fromKey(k));
   recomputeCrateTiles();
   recomputeToDelivery();
+  recomputeSpots();
 });
 
 /** @type { function (string): {x:number, y:number} } */
@@ -177,7 +211,10 @@ const fromKey = (k) => {
 
 /** Crates change delivery distances when they move */
 let toDeliveryCrates = "";
+/** Incremented whenever tiles or crates change: cached paths computed before are stale */
+let mapVersion = 0;
 function recomputeToDelivery() {
+  mapVersion++;
   toDeliveryCrates = Array.from(crates).sort().join(",");
   toDelivery = bfs(deliveryTiles, new Set(), true);
 }
@@ -289,12 +326,14 @@ function stepCost(to, direction, blocked, crateThere = crates.has(key(to))) {
  * on the way is still ahead: the next step in the same direction pushes it again.
  * - forward (default): cost from the nearest source to every tile, and the first move from the source
  * - reverse: cost from every tile to the nearest source, and the first move from that tile
+ * Entering a congested tile (forward only) costs CONGESTION_COST more: a short detour beats queueing.
  * @param { {x:number, y:number}[] } sources
  * @param { Set<string> } blocked tiles occupied by agents
  * @param { boolean } reverse
+ * @param { Set<string> } congested tiles next to opponents, or in a corridor they are in
  * @returns { Map< string, {steps:number, first?:Direction, pushed?:Direction} > }
  */
-function bfs(sources, blocked = new Set(), reverse = false) {
+function bfs(sources, blocked = new Set(), reverse = false, congested = new Set()) {
   /** @type { Map< string, {steps:number, first?:Direction, pushed?:Direction} > } */
   const found = new Map();
   /** @type { {x:number, y:number}[][] } tiles to expand, by cost */
@@ -317,7 +356,7 @@ function bfs(sources, blocked = new Set(), reverse = false) {
         if (nextType === undefined || nextType == "0" || blocked.has(k)) continue;
         const crateThere = !reverse && (crates.has(k) || here.pushed == direction);
         const step = reverse ? stepCost(tile, direction, blocked) : stepCost(next, direction, blocked, crateThere);
-        const total = cost + step;
+        const total = cost + step + (!reverse && congested.has(k) ? CONGESTION_COST : 0);
         if (total >= (found.get(k)?.steps ?? Infinity)) continue;
         found.set(k, {
           steps: total,
@@ -375,6 +414,12 @@ socket.onSensing((sensing) => {
   const sensedParcels = new Set();
   for (const p of sensing.parcels) {
     sensedParcels.add(p.id);
+    if (!parcels.has(p.id) && !p.carriedBy && waitingLearn.standing) {
+      // a parcel appeared in sight while I wait on a spot (learning how good waiting is)
+      waitingLearn.seen++;
+      waitingLearn.ids.add(p.id);
+      waitingLearn.newsAt = now;
+    }
     parcels.set(p.id, { ...p, seenAt: now });
   }
   for (const [id, p] of parcels) {
@@ -433,22 +478,76 @@ function obstacles() {
   return blocked;
 }
 
-/** Paths from my position, avoiding agents in sight (or not). Cached until I move or sense again. */
-let pathsCache = { at: "", paths: new Map(), ignoringAgents: new Map() };
-function pathsFromMe(ignoreAgents = false) {
-  const at = `${me.x}_${me.y}_${sensingCount}`;
-  if (pathsCache.at != at) pathsCache = { at, paths: bfs([me], obstacles()), ignoringAgents: bfs([me]) };
-  return ignoreAgents ? pathsCache.ignoringAgents : pathsCache.paths;
+/**
+ * Congested tiles (see GLOSSARY.md: congestion): next to an opponent in sight, or on the bottleneck
+ * (corridor, doorway) an opponent is in, up to CONGESTION_CORRIDOR_TILES tiles along it: going through
+ * means meeting it head-on.
+ * @returns { Set<string> }
+ */
+function congestion() {
+  const occupied = obstacles();
+  const congested = new Set();
+  for (const k of occupied) {
+    const { x, y } = fromKey(k);
+    for (const { dx, dy } of MOVES) congested.add(key({ x: x + dx, y: y + dy }));
+    if (!bottlenecks.has(k)) continue;
+    // flood along the bottleneck tiles connected to the opponent
+    const queue = [k];
+    const seen = new Set([k]);
+    while (queue.length && seen.size <= CONGESTION_CORRIDOR_TILES) {
+      const c = fromKey(/** @type {string} */ (queue.shift()));
+      for (const { dx, dy } of MOVES) {
+        const n = key({ x: c.x + dx, y: c.y + dy });
+        if (seen.has(n) || !bottlenecks.has(n)) continue;
+        seen.add(n);
+        congested.add(n);
+        queue.push(n);
+      }
+    }
+  }
+  for (const k of occupied) congested.delete(k); // impassable anyway
+  return congested;
 }
+
+/**
+ * Paths from a tile, avoiding agents in sight and preferring uncongested tiles (or ignoring agents altogether).
+ * Cached per sensing event and map version.
+ * @type { Map<string, Map< string, {steps:number, first?:Direction, pushed?:Direction} >> }
+ */
+let pathsCache = new Map();
+let pathsCacheAt = "";
+/**
+ * @param { {x:number, y:number} } from
+ * @param { boolean } ignoreAgents
+ */
+function pathsFrom(from, ignoreAgents = false) {
+  // stale after new perceptions, and after crate pushes: planning ahead of a push (pipelined steps)
+  // must not reuse paths that assume the crate where it was
+  if (pathsCacheAt != `${sensingCount}_${mapVersion}`) {
+    pathsCache = new Map();
+    pathsCacheAt = `${sensingCount}_${mapVersion}`;
+  }
+  const k = `${key(from)}_${ignoreAgents}`;
+  let paths = pathsCache.get(k);
+  if (!paths) {
+    paths = ignoreAgents ? bfs([from]) : bfs([from], obstacles(), false, congestion());
+    pathsCache.set(k, paths);
+  }
+  return paths;
+}
+
+/** Paths from my position, see pathsFrom */
+const pathsFromMe = (ignoreAgents = false) => pathsFrom(me, ignoreAgents);
 
 /** @type { function ({x:number, y:number}): number } steps from me, Infinity if unreachable */
 const steps = (tile) => pathsFromMe().get(key(tile))?.steps ?? Infinity;
 
 /** Paths from other agents (ignoring agents), cached per sensing event */
-let agentPathsCache = { at: -1, paths: new Map() };
+let agentPathsCache = { at: "", paths: new Map() };
 /** @type { function ({id:string, x:number, y:number}, {x:number, y:number}): number } */
 function agentSteps(agent, tile) {
-  if (agentPathsCache.at != sensingCount) agentPathsCache = { at: sensingCount, paths: new Map() };
+  const at = `${sensingCount}_${mapVersion}`;
+  if (agentPathsCache.at != at) agentPathsCache = { at, paths: new Map() };
   let paths = agentPathsCache.paths.get(agent.id);
   if (!paths) {
     paths = bfs([agent]);
@@ -460,11 +559,32 @@ function agentSteps(agent, tile) {
 /** @type { function ({x:number, y:number}): number } steps from a tile to the nearest delivery */
 const stepsToDelivery = (tile) => toDelivery.get(key(tile))?.steps ?? Infinity;
 
+/**
+ * Blocked targets: reachable on the map, but only through tiles opponents occupy.
+ * They are not chosen again until their cooldown expires, so we never stand in front of the same one for long.
+ * @type { Map<string, number> } tile → time until which it is not chosen
+ */
+const blockedTargets = new Map();
+/** @type { function ({x:number, y:number}): void } */
+function blockTarget(tile) {
+  blockedTargets.set(key(tile), Date.now() + BLOCKED_COOLDOWN_MS);
+  console.log("blocked target", key(tile), "cooldown", BLOCKED_COOLDOWN_MS, "ms");
+}
+/** @type { function ({x:number, y:number}): boolean } */
+function isBlockedTarget(tile) {
+  const until = blockedTargets.get(key(tile));
+  if (until === undefined) return false;
+  if (until > Date.now()) return true;
+  blockedTargets.delete(key(tile));
+  return false;
+}
+
 /** @returns nearest delivery tile reachable from me (if needed, once agents in the way move), with its distance */
 function nearestDelivery() {
   let best = { tile: /** @type { {x:number, y:number} | undefined } */ (undefined), steps: Infinity };
   for (const paths of [pathsFromMe(), pathsFromMe(true)]) {
     for (const t of deliveryTiles) {
+      if (isBlockedTarget(t)) continue;
       const s = paths.get(key(t))?.steps ?? Infinity;
       if (s < best.steps) best = { tile: t, steps: s };
     }
@@ -495,7 +615,7 @@ function utility(predicate) {
     return bagReward - bag.length * decayPerStep() * nearestDelivery().steps + (full ? 1000 : 0);
   }
 
-  if (type == "explore") return 0;
+  if (type == "explore" || type == "wait") return 0;
 
   return -Infinity;
 }
@@ -512,6 +632,7 @@ function valid(predicate) {
     const p = parcels.get(id);
     if (!p || p.carriedBy) return false; // gone, or someone took it
     if (carried().length >= game.capacity) return false; // I am full
+    if (isBlockedTarget(p)) return false; // opponents are in the way: try again after the cooldown
     const mine = pathsFromMe(true).get(key(p))?.steps ?? Infinity; // agents in the way move on
     if (mine == Infinity) return false; // unreachable
     // someone is clearly closer (positions of moving agents are rounded: a 1-step lead is noise)
@@ -521,13 +642,21 @@ function valid(predicate) {
   }
 
   if (type == "go_deliver") {
-    // agents move away: a delivery tile blocked only by agents is still worth heading to
-    return carried().length > 0 && deliveryTiles.some((t) => pathsFromMe(true).has(key(t)));
+    // agents move away: a delivery tile blocked only by agents is still worth heading to, unless it was blocked lately
+    return carried().length > 0 && deliveryTiles.some((t) => !isBlockedTarget(t) && pathsFromMe(true).has(key(t)));
+  }
+
+  if (type == "wait") {
+    // nothing worth taking, and either nothing to deliver or better to keep collecting (ticket 10)
+    if (!spotSpawners.size || !standOnSpots()) return false; // explore instead
+    if (carried().length && !keepCollecting()) return false;
+    return !freeParcels().some((p) => valid(["go_pick_up", p.x, p.y, p.id]));
   }
 
   if (type == "explore") {
-    // also when carrying but no delivery tile is reachable (e.g. crates in the way): look around
-    if (carried().length && valid(["go_deliver"])) return false;
+    // also when carrying but no delivery tile is reachable (e.g. crates in the way): look around;
+    // and when carrying while it pays to collect more first (ticket 10) on maps where I do not stand on spots
+    if (carried().length && valid(["go_deliver"]) && !keepCollecting()) return false;
     return !freeParcels().some((p) => valid(["go_pick_up", p.x, p.y, p.id]));
   }
 
@@ -540,7 +669,13 @@ const same = (a, b) => a.join(" ") == b.join(" ");
 /**
  * Options generation and filtering function
  */
+/** Last time options were generated: also done without sensing events, when there is nothing to work on */
+let optionsGeneratedAt = 0;
+/** With no intention left, options are generated again after this long even if nothing was sensed */
+const IDLE_REPLAN_MS = 200;
+
 function optionsGeneration() {
+  optionsGeneratedAt = Date.now();
   if (!me.id || me.x < 0 || !tiles.size) return;
 
   /**
@@ -549,7 +684,7 @@ function optionsGeneration() {
    */
   const options = [];
   for (const parcel of freeParcels()) options.push(["go_pick_up", parcel.x, parcel.y, parcel.id]);
-  if (carried().length) options.push(["go_deliver"]);
+  if (carried().length && !keepCollecting()) options.push(["go_deliver"]);
 
   /**
    * Options filtering: best valid option by utility
@@ -560,6 +695,7 @@ function optionsGeneration() {
    * Best option is selected
    */
   if (best) myAgent.push(best);
+  else if (valid(["wait"])) myAgent.push(["wait"]);
   else if (valid(["explore"])) myAgent.push(["explore"]);
 }
 
@@ -586,10 +722,11 @@ class IntentionRevision {
         const intention = this.intention_queue[0];
 
         // Is queued intention still valid? Do I still want to achieve it?
+        stats.busy();
         if (!valid(intention.predicate)) {
-          console.log("Skipping intention because no more valid", ...intention.predicate);
+          debug("Skipping intention because no more valid", ...intention.predicate);
         } else {
-          console.log("intentionRevision.loop", this.intention_queue.map((i) => i.predicate.join(" ")));
+          debug("intentionRevision.loop", this.intention_queue.map((i) => i.predicate.join(" ")));
           // Start achieving intention
           await intention
             .achieve()
@@ -599,6 +736,11 @@ class IntentionRevision {
 
         // Remove from the queue (also when skipped, otherwise the loop spins forever on it)
         this.intention_queue.shift();
+      } else {
+        stats.nothingToDo();
+        // the server sends sensing only when something in sight changes: in a quiet spot,
+        // waiting for it to deliberate again could leave me standing still for good
+        if (Date.now() - optionsGeneratedAt > IDLE_REPLAN_MS) optionsGeneration();
       }
       // Postpone next iteration at setImmediate
       await new Promise((res) => setImmediate(res));
@@ -607,7 +749,7 @@ class IntentionRevision {
 
   /** @type { function(...any): void } */
   log(...args) {
-    console.log(...args);
+    debug(...args);
   }
 
   /**
@@ -627,7 +769,7 @@ class IntentionRevisionQueue extends IntentionRevision {
    */
   async push(predicate) {
     if (this.intention_queue.find((i) => same(i.predicate, predicate))) return; // already queued
-    console.log("IntentionRevisionQueue.push", ...predicate);
+    debug("IntentionRevisionQueue.push", ...predicate);
     this.intention_queue.push(new IntentionDeliberation(this, predicate));
   }
 }
@@ -643,7 +785,7 @@ class IntentionRevisionReplace extends IntentionRevision {
   async push(predicate) {
     const last = this.intention_queue.at(this.intention_queue.length - 1);
     if (last && same(last.predicate, predicate)) return; // already being achieved
-    console.log("IntentionRevisionReplace.push", ...predicate);
+    debug("IntentionRevisionReplace.push", ...predicate);
     this.intention_queue.push(new IntentionDeliberation(this, predicate));
     if (last) last.stop(); // force current intention stop
   }
@@ -673,14 +815,16 @@ class IntentionRevisionRevise extends IntentionRevision {
     if (!best || current.stopped) return;
 
     if (!valid(current.predicate)) {
-      console.log("Revise: dropping", ...current.predicate, "(no more valid) for", ...best.predicate);
+      debug("Revise: dropping", ...current.predicate, "(no more valid) for", ...best.predicate);
+      stats.switched();
       current.stop(); // the loop's catch + shift() moves on to `best`
       return;
     }
 
     const gain = utility(best.predicate) - utility(current.predicate);
     if (gain > SWITCH_MARGIN) {
-      console.log("Revise: switching from", ...current.predicate, "to", ...best.predicate, "gain", gain.toFixed(1));
+      debug("Revise: switching from", ...current.predicate, "to", ...best.predicate, "gain", gain.toFixed(1));
+      stats.switched();
       current.stop();
     }
   }
@@ -704,6 +848,7 @@ if (!STRATEGIES[strategy]) {
 console.log("intention revision strategy:", strategy);
 const myAgent = new STRATEGIES[strategy]();
 myAgent.loop();
+stats.start(() => me.score);
 
 /**
  * IntentionDeliberation
@@ -741,7 +886,7 @@ class IntentionDeliberation {
   /** @type { function(...any): void } */
   log(...args) {
     if (this.#parent && this.#parent.log) this.#parent.log("\t", ...args);
-    else console.log(...args);
+    else debug(...args);
   }
 
   #started = false;
@@ -800,13 +945,18 @@ const planLibrary = [];
 /**
  * Resolves at the next sensing event, or after maxMs: the server only sends sensing
  * when something in sight changes, so waiting for it alone may never end.
+ * @param { number } maxMs
+ * @param { boolean } deliberate standing still on purpose (waiting time), not stuck (idle time)
  * @returns { Promise<void> }
  */
-function nextSensing(maxMs = 1000) {
+function nextSensing(maxMs = 1000, deliberate = false) {
+  const start = Date.now();
   return new Promise((res) => {
     const done = () => {
       clearTimeout(timer);
       socket.off("sensing", done);
+      if (deliberate) stats.waiting(Date.now() - start);
+      else stats.idle(Date.now() - start);
       res();
     };
     const timer = setTimeout(done, maxMs);
@@ -818,26 +968,30 @@ function nextSensing(maxMs = 1000) {
  * Move one step, update my position and the measured step duration.
  * Failed moves are logged with the target tile type, to verify the arrow semantics.
  * @param { Direction } direction
+ * @param { {x:number, y:number} } from where the step starts: my position, or where a step still in flight ends
  * @returns { Promise< {x:number, y:number} | false > }
  */
-async function move(direction) {
+async function move(direction, from = me) {
   const start = Date.now();
   const { dx, dy } = /** @type { {dx:number, dy:number} } */ (MOVES.find((m) => m.direction == direction));
-  const target = { x: me.x + dx, y: me.y + dy };
-  const pushing = crates.has(key(target));
+  const target = { x: from.x + dx, y: from.y + dy };
   try {
     const moved = await socket.emitMove(direction);
+    stats.step(Date.now() - start, !!moved);
     if (moved) {
       me.x = moved.x;
       me.y = moved.y;
       game.stepMs = 0.8 * game.stepMs + 0.2 * (Date.now() - start);
-      if (pushing) {
-        // the crate slid one tile further: update beliefs now (sensing may have done it already)
-        const slid = { x: target.x + dx, y: target.y + dy };
-        crates.delete(key(target));
+      pipeline.measured++;
+      // a crate believed on the tile I stepped onto slid one tile further: update beliefs now (sensing may have
+      // done it already). Judged from where I actually arrived: a pipelined step may start elsewhere than planned
+      if (crates.has(key(moved))) {
+        const slid = { x: moved.x + dx, y: moved.y + dy };
+        crates.delete(key(moved));
         crates.add(key(slid));
         recomputeToDelivery();
-        console.log("pushed crate", direction, "from", key(target), "to", key(slid));
+        stats.pushed();
+        console.log("pushed crate", direction, "from", key(moved), "to", key(slid));
       }
     } else {
       const blockedBy = obstacles().has(key(target)) ? "agent" : crates.has(key(target)) ? "crate" : "?";
@@ -846,27 +1000,12 @@ async function move(direction) {
     return moved;
   } catch (e) {
     // no acknowledgement within the timeout: wait for a fresh perception of my position
+    stats.step(Date.now() - start, false);
     await nextSensing();
     return false;
   }
 }
 
-/**
- * When agents block each other on bottlenecks (e.g. head-on in a 1-wide corridor), the one with
- * the smaller id gives way: it backs out to the nearest tile off the bottlenecks, so the other can pass.
- * A fixed priority makes sure that exactly one of two such agents moves.
- */
-async function makeWay() {
-  const near = Array.from(agents.values()).filter((a) => a.seenAt == lastSensingAt); // the ones in sight
-  if (!near.some((a) => a.id > me.id)) return; // I have priority (or nobody is in sight): the others move
-  const from = key(me);
-  for (let i = 0; i < MAKE_WAY_MAX_STEPS && bottlenecks.has(key(me)); i++) {
-    let best = { steps: Infinity, first: /** @type { Direction | undefined } */ (undefined) };
-    for (const [k, p] of pathsFromMe()) if (!bottlenecks.has(k) && !crates.has(k) && p.steps < best.steps) best = p;
-    if (!best.first || !(await move(best.first))) break;
-  }
-  if (key(me) != from) console.log("made way from", from, "to", key(me));
-}
 
 /**
  * Pick up free parcels on my tile and/or put down on a delivery tile, if worth it
@@ -878,11 +1017,14 @@ async function opportunisticActions() {
     for (const { id } of picked ?? []) {
       const p = parcels.get(id);
       if (p) p.carriedBy = me.id;
+      if (waitingLearn.ids.delete(id)) waitingLearn.won++;
     }
+    if (picked?.length) lastPickupAt = Date.now();
   }
   if (carried().length && deliveryTiles.some((t) => key(t) == here)) {
     const dropped = await socket.emitPutdown();
     for (const { id } of dropped ?? []) parcels.delete(id);
+    if (dropped?.length) stats.delivery(dropped.length);
     if (dropped?.length) console.log("delivered", dropped.length, "parcels on the way, score", me.score);
   }
 }
@@ -912,7 +1054,7 @@ class PlanBase {
   /** @type { function(...any): void } */
   log(...args) {
     if (this.#parent && this.#parent.log) this.#parent.log("\t", ...args);
-    else console.log(...args);
+    else debug(...args);
   }
 
   /** @type { IntentionDeliberation [] } */
@@ -968,6 +1110,7 @@ class GoDeliver extends PlanBase {
     if (carried().length) {
       const dropped = await socket.emitPutdown();
       for (const { id } of dropped ?? []) parcels.delete(id);
+      if (dropped?.length) stats.delivery(dropped.length);
       this.log("delivered", dropped?.length ?? 0, "parcels, score", me.score);
     }
     return true;
@@ -984,35 +1127,344 @@ class Explore extends PlanBase {
   }
 
   /**
-   * Go to the reachable spawner not seen for the longest time (penalised by distance).
-   * If no spawner is reachable (e.g. walled in by crates), look around the rest of the map.
+   * Go to the explore target (see exploreTarget), or wait for news if there is none.
    * @type { function( string, ...any ) : Promise<boolean> }
    */
   async execute(explore) {
     if (this.stopped) throw ["stopped"];
-    // reachable once agents in the way move on: wandering around because of them would block them in turn
-    const cost = (/** @type {{x:number, y:number}} */ t) => pathsFromMe(true).get(key(t))?.steps ?? Infinity;
-    const isTarget = (/** @type {{x:number, y:number}} */ t) => key(t) != key(me) && cost(t) < Infinity;
-    let reachable = spawnerTiles.filter(isTarget);
-    if (!reachable.length) reachable = Array.from(tiles.keys()).map(fromKey).filter(isTarget);
-    if (!reachable.length) {
+    const target = exploreTarget();
+    if (!target) {
       // e.g. standing on the only spawner, or everything blocked: wait instead of spinning
       await nextSensing();
       return true;
     }
-    const now = Date.now();
-    const score = (/** @type {{x:number, y:number}} */ t) => {
-      const unseenMs = now - (tileSeenAt.get(key(t)) ?? 0);
-      return Math.min(unseenMs, 60000) / (1 + cost(t)) + Math.random(); // random tie-break
-    };
-    const target = reachable.reduce((best, t) => (score(t) > score(best) ? t : best));
     await this.subIntention(["go_to", target.x, target.y]);
     return true;
   }
 }
 
 /**
- * Move along a shortest path on the directed map, avoiding perceived agents and crates.
+ * Wait for parcels on a good spot (ticket 07): go there and stand, until a parcel is worth taking (deliberation
+ * stops this intention), the spot gets congested, or no new parcel appeared in sight for SPOT_DWELL_MS.
+ * Then the intention ends and a spot is chosen again: the same one, or a better one nearby.
+ * @implements { Plan }
+ */
+class WaitAtSpot extends PlanBase {
+  /** @type { function( string, ...any ) : boolean } */
+  static isApplicableTo(wait) {
+    return wait == "wait";
+  }
+
+  /** @type { function( string, ...any ) : Promise<boolean> } */
+  async execute(wait) {
+    if (this.stopped) throw ["stopped"];
+    const spot = chooseSpot();
+    if (!spot) {
+      await nextSensing();
+      return true;
+    }
+    if (!currentSpot || key(currentSpot) != key(spot)) debug("waiting spot", key(spot), "expected spawns in sight/s", spot.rate.toFixed(3));
+    currentSpot = spot;
+    if (key(me) != key(spot)) await this.subIntention(["go_to", spot.x, spot.y]);
+    if (this.stopped) throw ["stopped"];
+
+    // stand; learning counts the parcels appearing in sight meanwhile
+    waitingLearn.standing = true;
+    const since = Date.now();
+    try {
+      while (!this.stopped && !spotCongested(spot) && Date.now() - Math.max(since, waitingLearn.newsAt) < SPOT_DWELL_MS) {
+        await nextSensing(500, true);
+      }
+    } finally {
+      waitingLearn.standing = false;
+      waitingLearn.expected += ((Date.now() - since) / 1000) * spot.rate;
+    }
+    if (this.stopped) throw ["stopped"];
+    return true;
+  }
+}
+
+/**
+ * Where to explore: the reachable spawner not seen for the longest time, penalised by distance,
+ * and much less attractive when an opponent is closer to it than I am (it will get there first,
+ * and walking the same laps as the opponents finds nothing). If no spawner is reachable
+ * (e.g. walled in by crates), any tile. Targets reachable without passing opponents come first;
+ * blocked targets are skipped.
+ * @returns { {x:number, y:number} | undefined }
+ */
+function exploreTarget() {
+  /** @type { function ({x:number, y:number}): number } */
+  let cost = () => Infinity;
+  /** @type { {x:number, y:number}[] } */
+  let reachable = [];
+  for (const ignoreAgents of [false, true]) {
+    cost = (t) => pathsFromMe(ignoreAgents).get(key(t))?.steps ?? Infinity;
+    const isTarget = (/** @type {{x:number, y:number}} */ t) => key(t) != key(me) && !isBlockedTarget(t) && cost(t) < Infinity;
+    reachable = spawnerTiles.filter(isTarget);
+    if (!reachable.length) reachable = Array.from(tiles.keys()).map(fromKey).filter(isTarget);
+    if (reachable.length) break;
+  }
+  if (!reachable.length) return undefined;
+  const now = Date.now();
+  const opponents = Array.from(agents.values()); // in sight or seen lately
+  /** @type { function ({x:number, y:number}): number } */
+  const score = (t) => {
+    const unseenMs = now - (tileSeenAt.get(key(t)) ?? 0);
+    const mine = cost(t);
+    const opponentCloser = opponents.some((a) => agentSteps(a, t) < mine);
+    return (Math.min(unseenMs, 60000) / (1 + mine)) * (opponentCloser ? EXPLORE_OPPONENT_CLOSER_FACTOR : 1);
+  };
+  let best = { tile: reachable[0], score: -Infinity };
+  for (const t of reachable) {
+    const s = score(t) + Math.random(); // random tie-break
+    if (s > best.score) best = { tile: t, score: s };
+  }
+  return best.tile;
+}
+
+/**
+ * Positioning (see GLOSSARY.md: waiting spot). A parcel goes to whoever is near when it spawns, within 1-2 s,
+ * so instead of crossing the map the agent stands where parcels spawn in sight, close to a delivery tile and
+ * away from opponents, and moves between nearby spots as their spawners go unseen for a while.
+ */
+
+/** Spawner tiles in sight from each tile (sight: Manhattan distance <= observation distance, through walls)
+ * @type { Map<string, {x:number, y:number}[]> } */
+let spotSpawners = new Map();
+/** Expected parcels spawning in sight per second on the best spot of the map */
+let bestSpotRate = 0;
+function recomputeSpots() {
+  spotSpawners = new Map();
+  const r = game.observationDistance;
+  for (const s of spawnerTiles) {
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dy = -(r - Math.abs(dx)); dy <= r - Math.abs(dx); dy++) {
+        const k = key({ x: s.x + dx, y: s.y + dy });
+        if (!isWalkable(k)) continue;
+        let list = spotSpawners.get(k);
+        if (!list) spotSpawners.set(k, (list = []));
+        list.push(s);
+      }
+    }
+  }
+  bestSpotRate = Math.max(0, ...Array.from(spotSpawners.values(), (l) => l.length)) * spawnRatePerSpawner();
+}
+
+/** Score of a spot = sum of its spawner weights / (1 + this * steps to delivery) */
+const SPOT_DELIVERY_WEIGHT = 0.05;
+/** ... * 1 / (1 + steps from me / this): far spots cost the walk */
+const SPOT_TRAVEL_SCALE = 20;
+/** Weight of a spawner an opponent is nearer to than the spot is: it would get there first */
+const SPOT_CONTESTED_WEIGHT = 0.3;
+/** A spawner not seen for this long counts up to twice: a parcel may be lying there */
+const SPOT_UNSEEN_MS = 10000;
+/**
+ * Stand on spots or explore? Standing pays only where parcels spawn in sight often: one spot sees few spawners,
+ * while moving also finds parcels lying around for a while. In 16-agent benchmarks standing beat exploring clearly
+ * on crossroads (about 12 spawns per minute in sight of the best spot) and lost on maps with 2-7.
+ * SPOT_MODE=stand / explore forces one (to compare), auto (default) decides per map with STAND_MIN_SPAWNS_PER_MIN.
+ */
+const SPOT_MODE = process.env.SPOT_MODE ?? "auto";
+const STAND_MIN_SPAWNS_PER_MIN = 10;
+/** @returns { boolean } wait on spots (true) or explore (false) */
+const standOnSpots = () =>
+  SPOT_MODE == "stand" || (SPOT_MODE == "auto" && bestSpotRate * 60 >= STAND_MIN_SPAWNS_PER_MIN);
+/** Keep the current spot unless another one scores this much better */
+const SPOT_SWITCH_FACTOR = 1.2;
+/** Leave the spot (and choose again) after this long without a new parcel in sight */
+const SPOT_DWELL_MS = 5000;
+/** Only the best spots by their static score are scored in full */
+const SPOT_CANDIDATES = 60;
+
+/** The spot I am heading to or standing on, with its expected spawns in sight per second
+ * @type { {x:number, y:number, rate:number} | undefined } */
+let currentSpot;
+
+/** Opponents in sight right now, or seen lately */
+const recentOpponents = () => Array.from(agents.values());
+
+/** @type { function ({x:number, y:number}): boolean } an opponent on the spot or next to it */
+function spotCongested(t) {
+  return Array.from(agents.values()).some((a) => a.seenAt == lastSensingAt && distance(a, t) <= 1);
+}
+
+/**
+ * Score of standing on tile t, and its expected parcels spawning in sight per second (before learning).
+ * @param { {x:number, y:number} } t
+ * @param { {x:number, y:number}[] } opponents
+ * @param { number } now
+ */
+function spotScore(t, opponents, now) {
+  const spawners = spotSpawners.get(key(t)) ?? [];
+  let weight = 0;
+  let uncontested = 0;
+  for (const s of spawners) {
+    const mine = distance(t, s);
+    const contested = opponents.some((a) => distance(a, s) < mine);
+    const unseen = Math.min(now - (tileSeenAt.get(key(s)) ?? 0), SPOT_UNSEEN_MS) / SPOT_UNSEEN_MS;
+    weight += (contested ? SPOT_CONTESTED_WEIGHT : 1) * (1 + unseen);
+    if (!contested) uncontested++;
+  }
+  const delivery = stepsToDelivery(t);
+  const rate = (uncontested + SPOT_CONTESTED_WEIGHT * (spawners.length - uncontested)) * spawnRatePerSpawner();
+  return { score: weight / (1 + SPOT_DELIVERY_WEIGHT * delivery), rate };
+}
+
+/** Parcels spawning per second on one spawner tile (spawns are spread over all spawners) */
+const spawnRatePerSpawner = () => (spawnerTiles.length ? 1000 / game.parcelGenMs / spawnerTiles.length : 0);
+
+/**
+ * The best waiting spot from here, or undefined when no spawner can be seen from anywhere reachable.
+ * @returns { {x:number, y:number, rate:number} | undefined }
+ */
+function chooseSpot() {
+  const travel = pathsFromMe(true);
+  const now = Date.now();
+  const opponents = recentOpponents();
+  /** @type { {t:{x:number, y:number}, s:number}[] } */
+  const candidates = [];
+  for (const [k, spawners] of spotSpawners) {
+    const t = fromKey(k);
+    const steps = travel.get(k)?.steps;
+    const delivery = stepsToDelivery(t);
+    if (steps === undefined || delivery == Infinity || isBlockedTarget(t) || crates.has(k)) continue;
+    candidates.push({ t, s: spawners.length / (1 + SPOT_DELIVERY_WEIGHT * delivery) / (1 + steps / SPOT_TRAVEL_SCALE) });
+  }
+  candidates.sort((a, b) => b.s - a.s);
+  let best = { t: /** @type { {x:number, y:number} | undefined } */ (undefined), score: -Infinity, rate: 0 };
+  let current = { score: -Infinity, rate: 0 };
+  for (const { t } of candidates.slice(0, SPOT_CANDIDATES)) {
+    if (spotCongested(t)) continue;
+    const { score, rate } = spotScore(t, opponents, now);
+    const total = score / (1 + (travel.get(key(t))?.steps ?? 0) / SPOT_TRAVEL_SCALE);
+    if (total > best.score) best = { t, score: total, rate };
+  }
+  if (currentSpot && !spotCongested(currentSpot) && travel.has(key(currentSpot))) {
+    const { score, rate } = spotScore(currentSpot, opponents, now);
+    current = { score: score / (1 + (travel.get(key(currentSpot))?.steps ?? 0) / SPOT_TRAVEL_SCALE), rate };
+    if (current.score * SPOT_SWITCH_FACTOR >= best.score) return { ...currentSpot, rate };
+  }
+  return best.t && { ...best.t, rate: best.rate };
+}
+
+/**
+ * Learning while waiting: how many parcels actually appear in sight per expected one, and the share of them I get.
+ */
+const waitingLearn = {
+  /** standing on a spot right now */
+  standing: false,
+  /** expected and seen parcels appearing in sight while standing */
+  expected: 0,
+  seen: 0,
+  /** of the parcels seen appearing while standing, the ones I picked up */
+  won: 0,
+  /** ids of the parcels seen appearing while standing */
+  ids: new Set(),
+  /** last time a new parcel appeared in sight while standing */
+  newsAt: 0,
+  /** seen per expected, kept between 0.2 and 3 (pessimistic prior: 1/2 until there is data) */
+  rateFactor() {
+    return Math.min(3, Math.max(0.2, (this.seen + 1) / (this.expected + 2)));
+  },
+  /** share of the parcels appearing in sight that I get (pessimistic prior: 1/4) */
+  winShare() {
+    return (this.won + 1) / (this.seen + 4);
+  },
+};
+
+/** Deliver right away when a delivery tile is this close */
+const DELIVER_NEAR_STEPS = 2;
+/** Deliver anyway after holding parcels this long without picking up another one */
+const MAX_HOLD_MS = 10000;
+/** With decay, keep collecting only when the expected gain beats the decay by this factor... */
+const KEEP_MARGIN = 1.5;
+/** ...and only once this many parcels were seen appearing in sight (the estimate is learned, not assumed) */
+const KEEP_MIN_SEEN = 5;
+/** Deliver at this many parcels at the latest: whatever is carried when the game ends is lost (and capacity may be
+ * infinite) */
+const KEEP_MAX_PARCELS = 3;
+/** Last time I picked up a parcel */
+let lastPickupAt = 0;
+
+/**
+ * Delivery timing (ticket 10): with parcels in the bag, is it better to keep collecting near the spawners than to
+ * deliver now? Without decay carrying is free: keep collecting until full, near a delivery tile, or no new pickup
+ * for MAX_HOLD_MS. With decay, per second carried parcels lose 1 point each, while waiting is expected to win
+ * (parcels spawning in sight) x (share I get) x (mean reward); measured with optimistic guesses, holding cost more
+ * than it won (benchmark), so with decay it only keeps collecting on learned evidence.
+ */
+function keepCollecting() {
+  const bag = carried();
+  if (!bag.length) return true;
+  if (process.env.KEEP_COLLECTING == "0") return false; // switched off: deliver after every pickup, to compare
+  if (bag.length >= Math.min(game.capacity, KEEP_MAX_PARCELS)) return false;
+  if (stepsToDelivery(me) <= DELIVER_NEAR_STEPS) return false;
+  if (Date.now() - lastPickupAt > MAX_HOLD_MS) return false;
+  const lossPerSec = (bag.length * 1000) / game.decayMs;
+  if (lossPerSec == 0) return true;
+  if (waitingLearn.seen < KEEP_MIN_SEEN) return false;
+  const rate = (currentSpot?.rate ?? 0) * waitingLearn.rateFactor();
+  const gainPerSec = rate * waitingLearn.winShare() * game.rewardAvg;
+  return gainPerSec > KEEP_MARGIN * lossPerSec;
+}
+
+/**
+ * Pipelined steps (ADR-0001): the next step is sent while the previous one is
+ * still in flight, so that it arrives at the server just as the previous one finishes, instead of one network
+ * round trip after it. Both travel the same network delay, so the right gap between sending them is the
+ * server's move duration, whatever the latency: it is learned from the steps the server rejects as too early.
+ */
+const PIPELINE = process.env.PIPELINE ?? "auto";
+const pipeline = {
+  /** acknowledged steps so far: the step time is only trusted after a few */
+  measured: 0,
+  /** mode of the last path, to log changes */
+  wasOn: false,
+  /**
+   * Is pipelining worth it now? PIPELINE=1 always, PIPELINE=0 never. By default ("auto") only when a network round
+   * trip is added to every step, i.e. acknowledgements take clearly longer than the server's move duration: without
+   * latency there is nothing to hide, and the steps sent too early would only cost time.
+   */
+  on() {
+    if (PIPELINE == "1") return true;
+    if (PIPELINE == "0") return false;
+    return this.measured >= PIPELINE_MIN_MEASURED && game.stepMs > this.gapMs + PIPELINE_MIN_ROUND_TRIP_MS;
+  },
+  /** ms between sending two consecutive steps: starts at the movement duration plus one clock frame */
+  gapMs: 100,
+  /** a step rejected as too early (the previous one was still running): wait longer next time */
+  early() {
+    this.gapMs = Math.min(this.gapMs + PIPELINE_GAP_UP_MS, 1000);
+  },
+  /** a step accepted: try a little shorter next time */
+  accepted() {
+    this.gapMs = Math.max(this.gapMs - PIPELINE_GAP_DOWN_MS, 10);
+  },
+};
+/** Pipeline only when acknowledgements take this much longer than the server's move duration (auto mode) */
+const PIPELINE_MIN_ROUND_TRIP_MS = 20;
+/** ...as measured over at least this many acknowledged steps */
+const PIPELINE_MIN_MEASURED = 10;
+/** Gap adaptation: up after an early (rejected) step, down after an accepted one */
+const PIPELINE_GAP_UP_MS = 10;
+const PIPELINE_GAP_DOWN_MS = 0.25;
+
+/** @type { function (number): Promise<void> } */
+const sleep = (ms) => new Promise((res) => setTimeout(res, Math.max(0, ms)));
+
+/**
+ * Would I stop on this tile to pick up or deliver? Steps are not pipelined across such stops.
+ * @type { function ({x:number, y:number}): boolean }
+ */
+function stopsAt(tile) {
+  const k = key(tile);
+  const pickup = carried().length < game.capacity && freeParcels().some((p) => key(p) == k);
+  const deliver = carried().length > 0 && deliveryTiles.some((t) => key(t) == k);
+  return pickup || deliver;
+}
+
+/**
+ * Move along a shortest path on the directed map, avoiding perceived agents and crates and preferring uncongested tiles.
  * The path is recomputed after every step, so it adapts to moving agents.
  * Free parcels on the way are picked up, and carried ones delivered when crossing a delivery tile.
  * @implements { Plan }
@@ -1024,32 +1476,141 @@ class PathMove extends PlanBase {
     return go_to == "go_to";
   }
 
+  /** consecutive failed steps, and sensing events waited for a blocked path */
+  #failures = 0;
+  #waits = 0;
+
   /** @type { function( string, ...any ) : Promise<boolean> } */
   async execute(go_to, x, y) {
-    let failures = 0;
-    let waits = 0;
-    while (me.x != x || me.y != y) {
+    const on = pipeline.on();
+    if (on != pipeline.wasOn) {
+      pipeline.wasOn = on;
+      console.log(`pipelined steps ${on ? "on" : "off"}: step acknowledged after ${Math.round(game.stepMs)} ms, gap ${Math.round(pipeline.gapMs)} ms`);
+    }
+    return on ? this.#pipelined({ x, y }) : this.#awaited({ x, y });
+  }
+
+  /**
+   * The first step from `from` towards `goal`, or undefined when there is none right now.
+   * Throws when the goal is unreachable, or blocked by agents for too long (then it becomes a blocked target).
+   * @param { {x:number, y:number} } from
+   * @param { {x:number, y:number} } goal
+   * @returns { Promise<Direction | undefined> }
+   */
+  async #firstStep(from, goal) {
+    const first = pathsFrom(from).get(key(goal))?.first;
+    if (first) return first;
+    // blocked only by agents (e.g. a narrow corridor)? wait briefly for them to move away,
+    // then give up on the target for a while: deliberation picks something else meanwhile
+    const reachableIgnoringAgents = pathsFrom(from, true).has(key(goal));
+    if (reachableIgnoringAgents && this.#waits++ < BLOCKED_WAIT_SENSINGS) {
+      await nextSensing();
+      return undefined;
+    }
+    if (reachableIgnoringAgents) blockTarget(goal);
+    throw [reachableIgnoringAgents ? "blocked by agents to" : "no path to", goal.x, goal.y];
+  }
+
+  /** A step failed: wait for fresh beliefs and re-plan, or give up after 3 in a row */
+  async #failed() {
+    if (++this.#failures >= 3) throw ["stucked"];
+    await nextSensing();
+  }
+
+  /**
+   * One step at a time: each step is sent after the previous one is acknowledged.
+   * @param { {x:number, y:number} } goal
+   */
+  async #awaited(goal) {
+    while (me.x != goal.x || me.y != goal.y) {
       if (this.stopped) throw ["stopped"];
-
-      const first = pathsFromMe().get(key({ x, y }))?.first;
-      if (!first) {
-        // blocked only by agents (e.g. a narrow corridor)? wait for them to move away
-        const reachableIgnoringAgents = pathsFromMe(true).has(key({ x, y }));
-        if (reachableIgnoringAgents && ++waits < BLOCKED_WAIT_SENSINGS) {
-          await makeWay(); // face-off in a corridor: one of the two backs out
-          await nextSensing();
-          continue;
-        }
-        throw [reachableIgnoringAgents ? "blocked by agents to" : "no path to", x, y];
-      }
-
+      const first = await this.#firstStep(me, goal);
+      if (!first) continue;
       if (await move(first)) {
-        failures = 0;
+        this.#failures = 0;
         await opportunisticActions();
-      } else if (++failures >= 3) throw ["stucked"];
-      else await nextSensing(); // blocked: wait for fresh beliefs and re-plan
+      } else await this.#failed();
     }
     return true;
+  }
+
+  /**
+   * Pipelined steps: while one step is in flight, the next one is planned from where it ends and sent
+   * pipeline.gapMs after it. Not across stops (pick up, deliver) or crate pushes, which go one at a time.
+   * @param { {x:number, y:number} } goal
+   */
+  async #pipelined(goal) {
+    /** @type { {result: Promise<{x:number, y:number} | false>, from: {x:number, y:number}, to: {x:number, y:number}, sentAt: number, pushing: boolean, early?: boolean} | undefined } */
+    let inflight;
+    /** waits for the step in flight; true if it was done */
+    const settle = async () => {
+      const step = inflight;
+      inflight = undefined;
+      if (!step) return true;
+      const ok = !!(await step.result);
+      if (ok) this.#failures = 0;
+      return ok;
+    };
+
+    while (true) {
+      if (this.stopped) {
+        await settle(); // the next intention's first step would be rejected while this one runs
+        throw ["stopped"];
+      }
+      const at = inflight ? inflight.to : me; // where I am once the step in flight is done
+      if (inflight && (key(at) == key(goal) || stopsAt(at) || inflight.pushing)) {
+        if (!(await settle())) await this.#failed();
+        continue;
+      }
+      if (!inflight) {
+        await opportunisticActions();
+        if (me.x == goal.x && me.y == goal.y) return true;
+      }
+
+      /** @type { Direction | undefined } */
+      let first;
+      try {
+        first = await this.#firstStep(at, goal);
+      } catch (error) {
+        await settle(); // the next intention's first step would be rejected while this one runs
+        throw error;
+      }
+      if (!first) continue;
+      const { dx, dy } = /** @type { {dx:number, dy:number} } */ (MOVES.find((m) => m.direction == first));
+      const to = { x: at.x + dx, y: at.y + dy };
+      const pushing = crates.has(key(to));
+      // if the step in flight fails, this one starts where that one started: it must not push a crate from there
+      const fallback = inflight && { x: inflight.from.x + dx, y: inflight.from.y + dy };
+      if (inflight && (pushing || (fallback && crates.has(key(fallback))))) {
+        await settle(); // pushes go one at a time: the crate beliefs change with them
+        continue;
+      }
+
+      const previous = inflight;
+      if (previous) await sleep(previous.sentAt + pipeline.gapMs - Date.now());
+      const step = { result: move(first, at), from: { x: at.x, y: at.y }, to, sentAt: Date.now(), pushing, early: false };
+      inflight = step;
+      if (!previous) continue;
+
+      // a step sent while another is in flight: rejected with nothing in the way means it arrived
+      // while the previous one was still running, i.e. it was sent too early
+      step.result = step.result.then((moved) => {
+        if (moved) pipeline.accepted();
+        else if (!obstacles().has(key(step.to))) {
+          step.early = true;
+          pipeline.early();
+        }
+        return moved;
+      });
+
+      // the previous step must be done before the new one makes sense: it was planned from where it ends
+      if (!(await previous.result)) {
+        await settle(); // planned from a tile I never reached: rejected, or it took me somewhere else
+        if (!previous.early) await this.#failed(); // too early is no failure: just re-plan and resend
+        continue;
+      }
+      this.#failures = 0;
+    }
   }
 }
 
@@ -1058,4 +1619,5 @@ class PathMove extends PlanBase {
 planLibrary.push(GoPickUp);
 planLibrary.push(GoDeliver);
 planLibrary.push(Explore);
+planLibrary.push(WaitAtSpot);
 planLibrary.push(PathMove);
