@@ -105,9 +105,22 @@ function getCurrentTime(location) {
 //   get_current_time: getCurrentTime,
 // };
 
+// Each tool carries its own description, so the prompt can be generated
+// from the registry instead of being kept in sync by hand.
 const TOOLS = {
-  // TODO: add tools here
+  calculate: {
+    fn: calculate,
+    description: 'calculate(expression): evaluates a mathematical expression, e.g. "3 * 17"',
+  },
+  get_current_time: {
+    fn: getCurrentTime,
+    description: "get_current_time(location): returns the current local time in a city (only Rome is supported)",
+  },
 };
+
+const TOOL_LIST = Object.values(TOOLS)
+  .map((tool) => `- ${tool.description}`)
+  .join("\n");
 
 // ==========================================
 // 4. Reusable LLM call
@@ -155,7 +168,25 @@ function extractAction(text) {
 
 
 const ACTION_PROMPT = `
-YOUR PROMPT
+You are an AI assistant.
+
+Available tools:
+${TOOL_LIST}
+
+If the user's request needs one of these tools, do not answer it yourself.
+Instead, respond exactly in this format, and nothing else:
+
+Action: <tool name>
+Action Input: <tool input>
+
+Examples:
+Action: calculate
+Action Input: 12 * 7
+
+Action: get_current_time
+Action Input: Rome
+
+If no tool is needed, answer normally.
 `.trim();
 
 const FINAL_ANSWER_PROMPT = `
@@ -272,7 +303,13 @@ while (true) {
   //   observation = `Error: unknown tool '${action}'. Available tools: ${Object.keys(TOOLS).join(", ")}`;
   // }
 
-  observation = "TODO: execute the selected tool through TOOLS";
+  // Object.hasOwn: ignore inherited keys such as "toString" or "constructor"
+  if (Object.hasOwn(TOOLS, action)) {
+    console.log(`[System executing tool: ${action}("${actionInput}")]`);
+    observation = await TOOLS[action].fn(actionInput);
+  } else {
+    observation = `Error: unknown tool '${action}'. Available tools: ${Object.keys(TOOLS).join(", ")}`;
+  }
 
   console.log(`[Observation: ${observation}]\n`);
 
