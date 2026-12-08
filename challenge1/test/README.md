@@ -19,10 +19,11 @@ Logs go to `logs/`, CSV results to `results/` (both git-ignored).
 | `run.sh <game> [secs] [agents] [script]` | one scenario, with per-agent diagnostics (deliveries, pushes, blocks) |
 | `ab.sh <game> <agents> <reps> label:script ...` | alternates versions on one scenario → `results/ab.csv` |
 | `rtt.mjs [--no-move]` | measures the round trip to the server in `.env` (e.g. the course server): run it once on campus/VPN to pick `LATENCY_MS` |
-| `latency.mjs` | preload simulating network latency: `LATENCY_MS=50 node --import ./challenge1/test/latency.mjs <agent>` (all scripts here use it) |
+| `latency.mjs` | preload simulating network latency: `LATENCY_MS=50 node --import ./challenge1/test/latency.mjs <agent>` (all scripts here use it); `LATENCY_JITTER_MS` adds random delay, messages kept in order. The course server (2026-12-07, VPN) is about `LATENCY_MS=190 LATENCY_JITTER_MS=80` |
 | `diag.sh <script> [games] [secs]` | recorded games (benchmark setup, 50 ms): god view of the whole game, our timestamped DEBUG log, final scores; prints `<tag> <map>` per game |
 | `analyze.py <diag output file>` | where the points go, per map: who picked up which parcels, distances at spawn, our time per intention, parcels per delivery |
 | `observe.mjs` / `timestamps.mjs` | used by `diag.sh`: admin recorder of every parcel and agent; preload putting a timestamp on every log line |
+| `swap.sh [script] [reps=3]` | scenario test for swapping when full: capacity 1, no decay, an admin places a parcel worth 10 for us to pick up, then one worth 40 (swap expected) or 15 (no swap) 2 steps away (`swap.mjs`) |
 | `node dump.mjs` | prints the live map with the crates and agents in sight |
 | `node offline.mjs <game.json> <x> <y>` | prints the agent's path costs from a position on a map, no server needed |
 

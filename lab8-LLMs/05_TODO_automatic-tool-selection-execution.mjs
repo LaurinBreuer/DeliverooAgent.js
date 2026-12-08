@@ -66,6 +66,16 @@ function calculate(expression) {
 //   ...
 // }
 
+async function callModel(messages, { temperature = 0.1 } = {}) {
+  const response = await client.chat.completions.create({
+    model: MODEL,
+    messages,
+    temperature,
+  });
+
+  return response.choices[0].message.content ?? "";
+}
+
 // ==========================================
 // 5. Parse model action
 // ==========================================
@@ -94,6 +104,21 @@ function calculate(expression) {
 // function extractAction(text) {
 //   ...
 // }
+
+function extractAction(text) {
+  // ^ and m flag: match at the start of any line, i flag: case-insensitive
+  const actionMatch = text.match(/^\s*Action:\s*(\w+)/im);
+  const inputMatch = text.match(/^\s*Action Input:\s*(.+)$/im);
+
+  if (!actionMatch || !inputMatch) {
+    return null;
+  }
+
+  return {
+    action: actionMatch[1].trim(),
+    actionInput: inputMatch[1].trim(),
+  };
+}
 
 // ==========================================
 // 6. Prompts
@@ -130,7 +155,17 @@ If no tool is needed, answer normally.
 // and that it must write a clear final answer.
 
 const FINAL_ANSWER_PROMPT = `
-TODO: write the final-answer prompt here
+You are an AI assistant writing the final answer for the user.
+
+You receive:
+- the original user request;
+- the action you previously selected (tool name and input);
+- the observation returned by executing that tool.
+
+Use the observation as the source of truth: do not recompute or change the result.
+If the observation is an error, explain briefly what went wrong.
+Write a clear, concise final answer to the original request.
+Do not output "Action:" or "Action Input:" lines.
 `.trim();
 
 // ==========================================
@@ -204,6 +239,13 @@ while (true) {
   //  TODO
   //});
 
+  const assistantDecision = await callModel(messages, { temperature: 0.1 });
+
+  messages.push({
+    role: "assistant",
+    content: assistantDecision,
+  });
+
   console.log(`Assistant decision:\n${assistantDecision}\n`);
 
 
@@ -219,7 +261,7 @@ while (true) {
   //
   // the program must extract the tool name and input before it can execute anything.
 
-  const parsedAction = null;
+  const parsedAction = extractAction(assistantDecision); 
 
   // CASE A:
   // If no action was found, the model already answered directly.
@@ -251,7 +293,10 @@ while (true) {
   // Otherwise, return an error such as:
   // Error: unknown tool '<tool name>'
 
-  observation = "TODO";
+  observation =
+    action === "calculate"
+      ? calculate(actionInput)
+      : `Error: unknown tool '${action}'`;
 
   console.log(`[Observation: ${observation}]\n`);
 
@@ -291,7 +336,22 @@ while (true) {
   //   { temperature: 0.1 }
   // );
 
-  const finalAnswer = "TODO";
+  const finalAnswer = await callModel(
+    [
+      {
+        role: "system",
+        content: FINAL_ANSWER_PROMPT,
+      },
+      {
+        role: "user",
+        content:
+          `Original user request:\n${userInput}\n\n` +
+          `Assistant decision:\n${assistantDecision}\n\n` +
+          `Tool observation:\n${observation}`,
+      },
+    ],
+    { temperature: 0.1 }
+  );
 
   console.log(`Assistant: ${finalAnswer}\n`);
 

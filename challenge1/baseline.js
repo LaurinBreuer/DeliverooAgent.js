@@ -1,5 +1,5 @@
 // Frozen baseline: challenge1/agent.js as of commit 50580bf. Benchmark opponent, do not edit.
-// Promote a newer agent to baseline only deliberately (see .scratch/agent-overhaul/spec.md).
+// Promote a newer agent to baseline only deliberately: benchmark results are compared against it.
 import "dotenv/config";
 import { DjsConnect } from "@unitn-asa/deliveroo-js-sdk/client";
 

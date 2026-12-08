@@ -1,5 +1,5 @@
 /**
- * Built-in measurements of how the agent spends its time (see GLOSSARY.md: step time, idle time, waiting time).
+ * Built-in measurements of how the agent spends its time.
  *
  * Every STATS_INTERVAL_MS a single line is printed, parsed by the benchmark (challenge1/test/bench.sh):
  *   STATS window_ms=5000 steps=46 rejected=1 step_ms=101 idle_ms=240 waiting_ms=0 switches=2 pushes=0 score=120
@@ -10,11 +10,12 @@
  * - idle_ms: unintended standing still (blocked, waiting for perception, nothing to do)
  * - waiting_ms: deliberate standing still (e.g. on a waiting spot)
  * - deliveries / delivered: putdowns on a delivery tile, and the parcels they banked
+ * - swaps: carried parcels put down for a better one
  */
 
 const STATS_INTERVAL_MS = 5000;
 
-const zero = () => ({ steps: 0, rejected: 0, stepMsSum: 0, paceMsSum: 0, paces: 0, idleMs: 0, waitingMs: 0, switches: 0, pushes: 0, deliveries: 0, delivered: 0 });
+const zero = () => ({ steps: 0, rejected: 0, stepMsSum: 0, paceMsSum: 0, paces: 0, idleMs: 0, waitingMs: 0, switches: 0, pushes: 0, deliveries: 0, delivered: 0, swaps: 0 });
 let counters = zero();
 let windowStart = Date.now();
 /** when the last step was done, 0 if none */
@@ -76,6 +77,9 @@ export const stats = {
   pushed() {
     counters.pushes++;
   },
+  swapped() {
+    counters.swaps++;
+  },
 
   /** A putdown on a delivery tile banked `n` parcels */
   delivery(n) {
@@ -96,7 +100,7 @@ export const stats = {
         ` step_ms=${moves ? Math.round(c.stepMsSum / moves) : 0} pace_ms=${c.paces ? Math.round(c.paceMsSum / c.paces) : 0}` +
         ` idle_ms=${Math.round(c.idleMs)}` +
         ` waiting_ms=${Math.round(c.waitingMs)} switches=${c.switches} pushes=${c.pushes}` +
-        ` deliveries=${c.deliveries} delivered=${c.delivered} score=${scoreOf()}`
+        ` deliveries=${c.deliveries} delivered=${c.delivered} swaps=${c.swaps} score=${scoreOf()}`
     );
     counters = zero();
     windowStart = now;

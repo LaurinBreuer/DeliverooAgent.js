@@ -9,8 +9,10 @@ import { stats } from "./stats.js";
  * Usage: node challenge1/agent.js [revise|replace|queue]   (default: revise)
  * Env: DEBUG=1 logs every deliberation step; a STATS line is printed every 5 s regardless (see stats.js).
  *      PIPELINE=auto (default) pipelines steps when there is network latency, PIPELINE=1 always, 0 never (see PathMove).
+ *      PIPELINE_DEPTH=<n> forces how many steps may be in flight; default: enough to cover the acknowledgement time.
  *      KEEP_COLLECTING=0 delivers after every pickup instead of collecting more near the spawners (see keepCollecting).
  *      SPOT_MODE=stand / explore forces waiting on spots / exploring; auto (default) decides per map (see standOnSpots).
+ *      SWAP=0 never swaps a carried parcel for a better one when full (see GoSwap).
  *
  * Changes w.r.t. the lab4 agent:
  * - capacity -1 means infinite (it used to disable pickups)
@@ -32,7 +34,6 @@ import { stats } from "./stats.js";
  * - with nothing worth taking, waits on a spot with many spawners in sight, near delivery and away from opponents,
  *   on maps where parcels spawn in sight of a spot often enough; explores otherwise
  * - without parcel decay, keeps collecting before delivering (carrying is free)
- *   (docs/adr/0001-pipeline-steps-to-hide-round-trip.md)
  */
 
 const socket = DjsConnect();
@@ -61,11 +62,15 @@ const MOVES = [
 
 /** Switch intention only if the new one is better by at least this many points */
 const SWITCH_MARGIN = 10;
+/** Utility bonus of the options that empty or free a full bag (deliver, swap): when full, nothing else is worth more */
+const FULL_BONUS = 1000;
+/** SWAP=0 switches off swapping when full, to compare */
+const SWAP = process.env.SWAP != "0";
 /** Remembered agents are forgotten after this many ms */
 const AGENT_MEMORY_MS = 2000;
 /** Sensing events to wait when the only path is blocked by other agents, before giving up on the target */
 const BLOCKED_WAIT_SENSINGS = 2;
-/** A blocked target is not chosen again for this long (see GLOSSARY.md: blocked target) */
+/** A blocked target is not chosen again for this long */
 const BLOCKED_COOLDOWN_MS = 2500;
 /** Extra path cost of a congested tile: next to an opponent, or in a corridor with one (see congestion()) */
 const CONGESTION_COST = 3;
@@ -109,8 +114,13 @@ const game = {
   /** max parcels I can carry */
   capacity: Infinity,
   observationDistance: 5,
-  /** measured ms per step, including network latency (updated by move()) */
+  /** measured ms from sending a move to its acknowledgement, including network latency (updated by move()) */
   stepMs: 500,
+  /**
+   * measured ms between two done steps while walking (updated by move()). Equals stepMs when steps are awaited;
+   * shorter with pipelined steps, which overlap their round trips. This is the time a step costs in decay
+   */
+  paceMs: 500,
   /** ms between two parcel spawns (on one of the spawner tiles, at random) */
   parcelGenMs: 2000,
   /** mean reward of a new parcel */
@@ -129,7 +139,7 @@ socket.onConfig((config) => {
   // -1 (or missing) means infinite
   game.capacity = capacity == null || capacity < 0 ? Infinity : capacity;
   game.observationDistance = player?.observation_distance ?? 5;
-  if (player?.movement_duration) game.stepMs = player.movement_duration;
+  if (player?.movement_duration) game.stepMs = game.paceMs = player.movement_duration;
   const generation = parcelOptions?.generation_event;
   game.parcelGenMs = generation == "frame" ? Number(config.CLOCK) : (CLOCK_MS[generation] ?? 2000);
   game.rewardAvg = parcelOptions?.reward_avg ?? 30;
@@ -138,7 +148,7 @@ socket.onConfig((config) => {
 });
 
 /** Points lost by each carried parcel for every step I take */
-const decayPerStep = () => game.stepMs / game.decayMs;
+const decayPerStep = () => game.paceMs / game.decayMs;
 
 /**
  * Map
@@ -464,8 +474,16 @@ const rewardOf = (p) => p.reward - (Date.now() - p.seenAt) / game.decayMs;
 /** @returns parcels I am carrying */
 const carried = () => Array.from(parcels.values()).filter((p) => p.carriedBy == me.id);
 
-/** @returns free parcels */
-const freeParcels = () => Array.from(parcels.values()).filter((p) => !p.carriedBy);
+/** Parcels I put down to swap them for a better one: ignored from then on, never swapped back */
+const swappedAway = new Set();
+/** Id of the parcel a swap in progress is heading to, once the worse one is put down */
+let swapTarget = undefined;
+
+/** @returns free parcels, except those I swapped away */
+const freeParcels = () => Array.from(parcels.values()).filter((p) => !p.carriedBy && !swappedAway.has(p.id));
+
+/** @returns the carried parcel with the lowest estimated reward, if any */
+const worstCarried = () => carried().sort((a, b) => rewardOf(a) - rewardOf(b))[0];
 
 /** @returns { Set<string> } tiles occupied by agents currently in sight (both tiles if moving) */
 function obstacles() {
@@ -479,7 +497,7 @@ function obstacles() {
 }
 
 /**
- * Congested tiles (see GLOSSARY.md: congestion): next to an opponent in sight, or on the bottleneck
+ * Congested tiles: next to an opponent in sight, or on the bottleneck
  * (corridor, doorway) an opponent is in, up to CONGESTION_CORRIDOR_TILES tiles along it: going through
  * means meeting it head-on.
  * @returns { Set<string> }
@@ -612,12 +630,39 @@ function utility(predicate) {
 
   if (type == "go_deliver") {
     const full = bag.length >= game.capacity;
-    return bagReward - bag.length * decayPerStep() * nearestDelivery().steps + (full ? 1000 : 0);
+    return bagReward - bag.length * decayPerStep() * nearestDelivery().steps + (full ? FULL_BONUS : 0);
+  }
+
+  if (type == "go_swap") {
+    const p = parcels.get(id);
+    if (!p) return -Infinity;
+    const trip = steps({ x, y }) + stepsToDelivery({ x, y });
+    // the worse one is already put down: now a plain pickup
+    if (swapTarget == id) return bagReward + rewardOf(p) - (bag.length + 1) * decayPerStep() * trip;
+    // delivering with the worst carried parcel replaced by this one, after the detour; full like go_deliver
+    const worst = worstCarried();
+    if (!worst) return -Infinity;
+    return bagReward - rewardOf(worst) + rewardOf(p) - bag.length * decayPerStep() * trip + FULL_BONUS;
   }
 
   if (type == "explore" || type == "wait") return 0;
 
   return -Infinity;
+}
+
+/**
+ * Is a free parcel worth heading to, capacity apart?
+ * @param { {x:number, y:number, id:string, reward:number, seenAt:number} } p
+ * @returns { boolean }
+ */
+function worthPickingUp(p) {
+  if (isBlockedTarget(p)) return false; // opponents are in the way: try again after the cooldown
+  const mine = pathsFromMe(true).get(key(p))?.steps ?? Infinity; // agents in the way move on
+  if (mine == Infinity) return false; // unreachable
+  // someone is clearly closer (positions of moving agents are rounded: a 1-step lead is noise)
+  for (const a of agents.values()) if (agentSteps(a, p) + 1 < mine) return false;
+  const trip = mine + stepsToDelivery(p);
+  return rewardOf(p) - decayPerStep() * trip > 0; // it would not expire before delivery
 }
 
 /**
@@ -632,13 +677,16 @@ function valid(predicate) {
     const p = parcels.get(id);
     if (!p || p.carriedBy) return false; // gone, or someone took it
     if (carried().length >= game.capacity) return false; // I am full
-    if (isBlockedTarget(p)) return false; // opponents are in the way: try again after the cooldown
-    const mine = pathsFromMe(true).get(key(p))?.steps ?? Infinity; // agents in the way move on
-    if (mine == Infinity) return false; // unreachable
-    // someone is clearly closer (positions of moving agents are rounded: a 1-step lead is noise)
-    for (const a of agents.values()) if (agentSteps(a, p) + 1 < mine) return false;
-    const trip = mine + stepsToDelivery(p);
-    return rewardOf(p) - decayPerStep() * trip > 0; // it would not expire before delivery
+    return worthPickingUp(p);
+  }
+
+  if (type == "go_swap") {
+    const p = parcels.get(id);
+    if (!p || p.carriedBy || swappedAway.has(id)) return false;
+    if (swapTarget == id) return carried().length < game.capacity && worthPickingUp(p); // worse one already put down
+    if (carried().length < game.capacity) return false; // only when full
+    if (!worthPickingUp(p)) return false;
+    return utility(predicate) - utility(["go_deliver"]) >= SWITCH_MARGIN;
   }
 
   if (type == "go_deliver") {
@@ -647,7 +695,7 @@ function valid(predicate) {
   }
 
   if (type == "wait") {
-    // nothing worth taking, and either nothing to deliver or better to keep collecting (ticket 10)
+    // nothing worth taking, and either nothing to deliver or better to keep collecting
     if (!spotSpawners.size || !standOnSpots()) return false; // explore instead
     if (carried().length && !keepCollecting()) return false;
     return !freeParcels().some((p) => valid(["go_pick_up", p.x, p.y, p.id]));
@@ -655,7 +703,7 @@ function valid(predicate) {
 
   if (type == "explore") {
     // also when carrying but no delivery tile is reachable (e.g. crates in the way): look around;
-    // and when carrying while it pays to collect more first (ticket 10) on maps where I do not stand on spots
+    // and when carrying while it pays to collect more first on maps where I do not stand on spots
     if (carried().length && valid(["go_deliver"]) && !keepCollecting()) return false;
     return !freeParcels().some((p) => valid(["go_pick_up", p.x, p.y, p.id]));
   }
@@ -685,6 +733,7 @@ function optionsGeneration() {
   const options = [];
   for (const parcel of freeParcels()) options.push(["go_pick_up", parcel.x, parcel.y, parcel.id]);
   if (carried().length && !keepCollecting()) options.push(["go_deliver"]);
+  if (SWAP && carried().length >= game.capacity) for (const p of freeParcels()) options.push(["go_swap", p.x, p.y, p.id]);
 
   /**
    * Options filtering: best valid option by utility
@@ -964,6 +1013,10 @@ function nextSensing(maxMs = 1000, deliberate = false) {
   });
 }
 
+/** Gaps between done steps longer than this are stops, not walking: left out of game.paceMs (as in stats pace_ms) */
+const PACE_MAX_GAP_MS = 1000;
+let lastStepDoneAt = 0;
+
 /**
  * Move one step, update my position and the measured step duration.
  * Failed moves are logged with the target tile type, to verify the arrow semantics.
@@ -982,6 +1035,10 @@ async function move(direction, from = me) {
       me.x = moved.x;
       me.y = moved.y;
       game.stepMs = 0.8 * game.stepMs + 0.2 * (Date.now() - start);
+      const now = Date.now();
+      // gaps over PACE_MAX_GAP_MS are stops (pickup, delivery, waiting), not walking
+      if (now - lastStepDoneAt < PACE_MAX_GAP_MS) game.paceMs = 0.8 * game.paceMs + 0.2 * (now - lastStepDoneAt);
+      lastStepDoneAt = now;
       pipeline.measured++;
       // a crate believed on the tile I stepped onto slid one tile further: update beliefs now (sensing may have
       // done it already). Judged from where I actually arrived: a pipelined step may start elsewhere than planned
@@ -1012,7 +1069,9 @@ async function move(direction, from = me) {
  */
 async function opportunisticActions() {
   const here = key(me);
-  if (freeParcels().some((p) => key(p) == here) && carried().length < game.capacity) {
+  // a pickup takes every parcel on the tile: never where a parcel I swapped away lies
+  const swappedHere = Array.from(parcels.values()).some((p) => !p.carriedBy && swappedAway.has(p.id) && key(p) == here);
+  if (freeParcels().some((p) => key(p) == here) && carried().length < game.capacity && !swappedHere) {
     const picked = await socket.emitPickup();
     for (const { id } of picked ?? []) {
       const p = parcels.get(id);
@@ -1092,6 +1151,48 @@ class GoPickUp extends PlanBase {
 }
 
 /**
+ * Swap when full: put down the lowest-reward carried parcel here, then go and pick up the better one.
+ * Put down here, not on the target's tile: a pickup there would take the dropped parcel back too.
+ * @implements { Plan }
+ */
+class GoSwap extends PlanBase {
+  /** @type { function( string, ...any ) : boolean } */
+  static isApplicableTo(go_swap) {
+    return go_swap == "go_swap";
+  }
+
+  /** @type { function( string, ...any ) : Promise<boolean> } */
+  async execute(go_swap, x, y, id) {
+    if (this.stopped) throw ["stopped"];
+    if (swapTarget != id) {
+      const worst = worstCarried();
+      if (!worst) throw ["nothing to swap"];
+      const worth = rewardOf(worst);
+      const dropped = await socket.emitPutdown([worst.id]);
+      if (!dropped?.length) throw ["putdown failed"];
+      for (const { id: droppedId } of dropped) {
+        swappedAway.add(droppedId);
+        const p = parcels.get(droppedId);
+        if (p) Object.assign(p, { carriedBy: null, x: me.x, y: me.y });
+      }
+      swapTarget = id;
+      stats.swapped();
+      const target = parcels.get(id);
+      console.log("swap: put down", worst.id, "worth", worth.toFixed(0), "for", id, "worth", target ? rewardOf(target).toFixed(0) : "?");
+    }
+    try {
+      if (this.stopped) throw ["stopped"];
+      await this.subIntention(["go_to", x, y]);
+      if (this.stopped) throw ["stopped"];
+      await opportunisticActions();
+    } finally {
+      swapTarget = undefined;
+    }
+    return true;
+  }
+}
+
+/**
  * @implements { Plan }
  */
 class GoDeliver extends PlanBase {
@@ -1144,7 +1245,7 @@ class Explore extends PlanBase {
 }
 
 /**
- * Wait for parcels on a good spot (ticket 07): go there and stand, until a parcel is worth taking (deliberation
+ * Wait for parcels on a good spot: go there and stand, until a parcel is worth taking (deliberation
  * stops this intention), the spot gets congested, or no new parcel appeared in sight for SPOT_DWELL_MS.
  * Then the intention ends and a spot is chosen again: the same one, or a better one nearby.
  * @implements { Plan }
@@ -1223,7 +1324,7 @@ function exploreTarget() {
 }
 
 /**
- * Positioning (see GLOSSARY.md: waiting spot). A parcel goes to whoever is near when it spawns, within 1-2 s,
+ * Positioning on waiting spots. A parcel goes to whoever is near when it spawns, within 1-2 s,
  * so instead of crossing the map the agent stands where parcels spawn in sight, close to a delivery tile and
  * away from opponents, and moves between nearby spots as their spawners go unseen for a while.
  */
@@ -1387,7 +1488,7 @@ const KEEP_MAX_PARCELS = 3;
 let lastPickupAt = 0;
 
 /**
- * Delivery timing (ticket 10): with parcels in the bag, is it better to keep collecting near the spawners than to
+ * Delivery timing: with parcels in the bag, is it better to keep collecting near the spawners than to
  * deliver now? Without decay carrying is free: keep collecting until full, near a delivery tile, or no new pickup
  * for MAX_HOLD_MS. With decay, per second carried parcels lose 1 point each, while waiting is expected to win
  * (parcels spawning in sight) x (share I get) x (mean reward); measured with optimistic guesses, holding cost more
@@ -1409,10 +1510,12 @@ function keepCollecting() {
 }
 
 /**
- * Pipelined steps (ADR-0001): the next step is sent while the previous one is
+ * Pipelined steps: the next step is sent while the previous one is
  * still in flight, so that it arrives at the server just as the previous one finishes, instead of one network
  * round trip after it. Both travel the same network delay, so the right gap between sending them is the
  * server's move duration, whatever the latency: it is learned from the steps the server rejects as too early.
+ * Several steps may be in flight at once: enough to cover the acknowledgement time, which on the
+ * course server (~480 ms) is several times the gap.
  */
 const PIPELINE = process.env.PIPELINE ?? "auto";
 const pipeline = {
@@ -1440,13 +1543,31 @@ const pipeline = {
   accepted() {
     this.gapMs = Math.max(this.gapMs - PIPELINE_GAP_DOWN_MS, 10);
   },
+  /**
+   * How many steps may be in flight: enough to keep sending one every gapMs until the first is acknowledged,
+   * i.e. acknowledgement time / gap, plus one for acknowledgements later than average.
+   * PIPELINE_DEPTH=<n> forces it (2 = at most one step ahead).
+   */
+  depth() {
+    if (PIPELINE_DEPTH > 0) return PIPELINE_DEPTH;
+    const needed = Math.ceil(game.stepMs / Math.max(this.gapMs, 1)) + 1;
+    return Math.min(Math.max(needed, 2), PIPELINE_MAX_DEPTH);
+  },
 };
+const PIPELINE_DEPTH = Number(process.env.PIPELINE_DEPTH ?? 0);
+/** Most steps in flight: each one after a failure goes astray, so do not send more than needed */
+const PIPELINE_MAX_DEPTH = 6;
+/** Pipelined steps not done in a row before waiting for fresh beliefs (an unseen obstacle looks like "too early") */
+const PIPELINE_MAX_REJECTED_IN_ROW = 3;
 /** Pipeline only when acknowledgements take this much longer than the server's move duration (auto mode) */
 const PIPELINE_MIN_ROUND_TRIP_MS = 20;
 /** ...as measured over at least this many acknowledged steps */
 const PIPELINE_MIN_MEASURED = 10;
-/** Gap adaptation: up after an early (rejected) step, down after an accepted one */
-const PIPELINE_GAP_UP_MS = 10;
+/**
+ * Gap adaptation: up after an early (rejected) step, down after an accepted one. The ratio is the share of early
+ * steps it settles at (5%): an early step costs about one gap, as the steps after it go on
+ */
+const PIPELINE_GAP_UP_MS = 5;
 const PIPELINE_GAP_DOWN_MS = 0.25;
 
 /** @type { function (number): Promise<void> } */
@@ -1485,7 +1606,7 @@ class PathMove extends PlanBase {
     const on = pipeline.on();
     if (on != pipeline.wasOn) {
       pipeline.wasOn = on;
-      console.log(`pipelined steps ${on ? "on" : "off"}: step acknowledged after ${Math.round(game.stepMs)} ms, gap ${Math.round(pipeline.gapMs)} ms`);
+      console.log(`pipelined steps ${on ? "on" : "off"}: step acknowledged after ${Math.round(game.stepMs)} ms, one done every ${Math.round(game.paceMs)} ms, gap ${Math.round(pipeline.gapMs)} ms, depth ${pipeline.depth()}`);
     }
     return on ? this.#pipelined({ x, y }) : this.#awaited({ x, y });
   }
@@ -1535,36 +1656,76 @@ class PathMove extends PlanBase {
   }
 
   /**
-   * Pipelined steps: while one step is in flight, the next one is planned from where it ends and sent
-   * pipeline.gapMs after it. Not across stops (pick up, deliver) or crate pushes, which go one at a time.
+   * Pipelined steps: up to pipeline.depth() steps are in flight, each sent pipeline.gapMs after the previous one and
+   * planned from where the steps in flight are predicted to end. Not across stops (pick up, deliver) or crate pushes,
+   * which go one at a time.
+   * Acknowledgements arrive in order. A step rejected as too early (or one that, after it, started from another tile
+   * than planned) does not stop the others: the prediction is redone from the acknowledged position, simulating the
+   * remaining steps on the map. Only a step blocked by something in the way waits for all and re-plans (#failed).
    * @param { {x:number, y:number} } goal
    */
   async #pipelined(goal) {
-    /** @type { {result: Promise<{x:number, y:number} | false>, from: {x:number, y:number}, to: {x:number, y:number}, sentAt: number, pushing: boolean, early?: boolean} | undefined } */
-    let inflight;
-    /** waits for the step in flight; true if it was done */
-    const settle = async () => {
-      const step = inflight;
-      inflight = undefined;
-      if (!step) return true;
-      const ok = !!(await step.result);
-      if (ok) this.#failures = 0;
-      return ok;
+    /**
+     * @typedef { {direction: Direction, result: Promise<any>, sentAt: number, pushing: boolean, ahead: boolean,
+     *   settled: boolean, ok: boolean, kind?: "early" | "astray" | "blocked"} } Step
+     */
+    /** @type { Step[] } steps sent and not yet handled, in sending order */
+    const queue = [];
+    /** where the server put me after the last acknowledged step */
+    let confirmed = { x: me.x, y: me.y };
+    /** steps not done in a row, whatever the reason: an unseen obstacle looks like "too early" */
+    let rejectedInRow = 0;
+    const drain = async () => {
+      const steps = queue.splice(0);
+      for (const step of steps) await step.result;
+    };
+    /** where I end up once the steps in flight are done, if each one does what the map allows */
+    const predicted = () => {
+      let at = confirmed;
+      for (const step of queue) {
+        if (step.settled) continue;
+        const { dx, dy } = /** @type { {dx:number, dy:number} } */ (MOVES.find((m) => m.direction == step.direction));
+        const to = { x: at.x + dx, y: at.y + dy };
+        if (canEnter(to, step.direction)) at = to;
+      }
+      return at;
     };
 
     while (true) {
       if (this.stopped) {
-        await settle(); // the next intention's first step would be rejected while this one runs
+        await drain(); // the next intention's first step would be rejected while these run
         throw ["stopped"];
       }
-      const at = inflight ? inflight.to : me; // where I am once the step in flight is done
-      if (inflight && (key(at) == key(goal) || stopsAt(at) || inflight.pushing)) {
-        if (!(await settle())) await this.#failed();
+      // handle the acknowledged steps, in order
+      let blocked = false;
+      while (queue.length && queue[0].settled) {
+        const step = /** @type { Step } */ (queue.shift());
+        if (step.ok) {
+          this.#failures = 0;
+          rejectedInRow = 0;
+        } else if (step.kind == "blocked" || ++rejectedInRow >= PIPELINE_MAX_REJECTED_IN_ROW) blocked = true;
+      }
+      if (blocked) {
+        rejectedInRow = 0;
+        await drain();
+        await this.#failed();
         continue;
       }
-      if (!inflight) {
+
+      const last = queue.at(-1);
+      if (!last) confirmed = { x: me.x, y: me.y };
+      const at = last ? predicted() : me;
+      if (last && (key(at) == key(goal) || stopsAt(at) || last.pushing)) {
+        await queue[0].result; // the steps in flight end where I stop: let them finish
+        continue;
+      }
+      if (!last) {
         await opportunisticActions();
         if (me.x == goal.x && me.y == goal.y) return true;
+      }
+      if (queue.length >= pipeline.depth()) {
+        await queue[0].result;
+        continue;
       }
 
       /** @type { Direction | undefined } */
@@ -1572,51 +1733,68 @@ class PathMove extends PlanBase {
       try {
         first = await this.#firstStep(at, goal);
       } catch (error) {
-        await settle(); // the next intention's first step would be rejected while this one runs
+        await drain(); // the next intention's first step would be rejected while these run
         throw error;
       }
       if (!first) continue;
       const { dx, dy } = /** @type { {dx:number, dy:number} } */ (MOVES.find((m) => m.direction == first));
       const to = { x: at.x + dx, y: at.y + dy };
       const pushing = crates.has(key(to));
-      // if the step in flight fails, this one starts where that one started: it must not push a crate from there
-      const fallback = inflight && { x: inflight.from.x + dx, y: inflight.from.y + dy };
-      if (inflight && (pushing || (fallback && crates.has(key(fallback))))) {
-        await settle(); // pushes go one at a time: the crate beliefs change with them
+      // with n steps in flight, this one may start up to n tiles from where it was planned if some of them do not
+      // go as predicted: it must not push a crate from there. Pushes go one at a time: crate beliefs change with them
+      if (last && (pushing || crateWithin(to, queue.length))) {
+        await queue[0].result;
         continue;
       }
-
-      const previous = inflight;
-      if (previous) await sleep(previous.sentAt + pipeline.gapMs - Date.now());
-      const step = { result: move(first, at), from: { x: at.x, y: at.y }, to, sentAt: Date.now(), pushing, early: false };
-      inflight = step;
-      if (!previous) continue;
-
-      // a step sent while another is in flight: rejected with nothing in the way means it arrived
-      // while the previous one was still running, i.e. it was sent too early
-      step.result = step.result.then((moved) => {
-        if (moved) pipeline.accepted();
-        else if (!obstacles().has(key(step.to))) {
-          step.early = true;
-          pipeline.early();
+      if (last) {
+        const wait = last.sentAt + pipeline.gapMs - Date.now();
+        if (wait > 0) {
+          await Promise.race([sleep(wait), queue[0].result]);
+          continue; // re-plan: an acknowledgement or beliefs may have changed meanwhile
         }
+      }
+
+      /** @type { Step } */
+      const step = { direction: first, result: move(first, at), sentAt: Date.now(), pushing, ahead: !!last, settled: false, ok: false };
+      step.result = step.result.then((moved) => {
+        const from = confirmed; // acknowledgements arrive in order: this is where the step really started
+        if (moved) {
+          confirmed = { x: moved.x, y: moved.y };
+          if (step.ahead) pipeline.accepted();
+        } else {
+          const target = { x: from.x + dx, y: from.y + dy };
+          if (!canEnter(target, first)) step.kind = "astray"; // started elsewhere than planned, into a wall
+          else if (step.ahead && !obstacles().has(key(target)) && !crates.has(key(target))) {
+            step.kind = "early"; // nothing in the way: it arrived while the previous step was still running
+            pipeline.early();
+          } else step.kind = "blocked";
+        }
+        step.settled = true;
+        step.ok = !!moved;
         return moved;
       });
-
-      // the previous step must be done before the new one makes sense: it was planned from where it ends
-      if (!(await previous.result)) {
-        await settle(); // planned from a tile I never reached: rejected, or it took me somewhere else
-        if (!previous.early) await this.#failed(); // too early is no failure: just re-plan and resend
-        continue;
-      }
-      this.#failures = 0;
+      queue.push(step);
+      debug(`pipe sent ${first} inflight=${queue.length} depth=${pipeline.depth()} gap=${Math.round(pipeline.gapMs)} ack=${Math.round(game.stepMs)}`);
     }
   }
+}
+
+/**
+ * Is a believed crate within `n` steps (Manhattan distance) of `tile`?
+ * @type { function ({x:number, y:number}, number): boolean }
+ */
+function crateWithin(tile, n) {
+  for (const k of crates) {
+    const [x, y] = k.split("_").map(Number);
+    if (Math.abs(x - tile.x) + Math.abs(y - tile.y) <= n) return true;
+  }
+  return false;
 }
 
 // plan classes are added to plan library, tried in this order.
 // No blind fallback: moving while ignoring the map does not respect the arrows.
 planLibrary.push(GoPickUp);
+planLibrary.push(GoSwap);
 planLibrary.push(GoDeliver);
 planLibrary.push(Explore);
 planLibrary.push(WaitAtSpot);

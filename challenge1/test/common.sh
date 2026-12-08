@@ -3,6 +3,7 @@
 #   PORT             local Deliveroo.js server port (default 8080)
 #   DELIVEROO_GAMES  folder with the game .json files (default: the Deliveroo.js checkout next to this repo)
 #   LATENCY_MS       simulated round trip for the agents started here (default 0, see latency.mjs)
+#   LATENCY_JITTER_MS  random extra delay on top (default 0; course server ≈ LATENCY_MS=190 LATENCY_JITTER_MS=80)
 #   GAME_OVERRIDES   JSON merged into every game loaded, e.g. '{"parcels":{"decaying_event":"infinite"}}'
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$TEST_DIR/../.." && pwd)"
