@@ -47,132 +47,34 @@ const SWITCH_MARGIN = 10;
 /**
  * @type { {id:string, name:string, x:number, y:number, score:number} }
  */
-const me = { id: "", name: "", x: -1, y: -1, score: 0 };
+const me = {id: '', name: '', x: -1, y: -1, score: 0};
 
-socket.onSensing(({ self }) => {
-  if (!self) return;
-  const { id, name, x, y, score } = self;
-  me.id = id;
-  me.name = name;
-  me.score = score;
-  // compare with undefined, not truthiness: 0 is a valid coordinate.
-  // While moving coordinates are fractional: keep the last integer tile.
-  if (x !== undefined && y !== undefined && Number.isInteger(x) && Number.isInteger(y)) {
-    me.x = x;
-    me.y = y;
-  }
-});
-
-/**
- * Game settings needed by the utility function
- */
-const game = {
-  /** ms for a parcel to lose 1 point */
-  decayMs: 1000,
-  /** max parcels I can carry */
-  capacity: Infinity,
-  observationDistance: 5,
-  /** measured ms per step, including network latency (updated by move()) */
-  stepMs: 500,
-};
-
-/** @type { Record<string, number> } */
-const CLOCK_MS = { "1s": 1000, "2s": 2000, "5s": 5000, "10s": 10000, "1m": 60000, "1h": 3600000 };
-
-socket.onConfig((config) => {
-  const { parcels: parcelOptions, player } = config.GAME;
-  const decay = parcelOptions?.decaying_event;
-  game.decayMs =
-    decay == "infinite" ? Infinity : decay == "frame" ? Number(config.CLOCK) : (CLOCK_MS[decay] ?? 1000);
-  game.capacity = player?.capacity ?? Infinity;
-  game.observationDistance = player?.observation_distance ?? 5;
-  console.log("config: decay every", game.decayMs, "ms, capacity", game.capacity);
-});
-
-/** Points lost by each carried parcel for every step I take */
-const decayPerStep = () => game.stepMs / game.decayMs;
-
-/** @type { Set<string> } walkable tiles */
-const walkable = new Set();
-/** @type { {x:number, y:number}[] } */
-let deliveryTiles = [];
-/** @type { {x:number, y:number}[] } */
-let spawnerTiles = [];
-/** Steps from every tile to its nearest delivery tile
- * @type { Map<string, {steps:number}> } */
-let toDelivery = new Map();
-
-socket.onMap((width, height, tiles) => {
-  walkable.clear();
-  for (const t of tiles) if (String(t.type) != "0") walkable.add(key(t)); // '0' is a wall
-  deliveryTiles = tiles.filter((t) => ["2", "9"].includes(String(t.type))); // delivery, double delivery
-  spawnerTiles = tiles.filter((t) => String(t.type) == "1");
-  toDelivery = bfs(deliveryTiles);
-  console.log("map", width, "x", height, deliveryTiles.length, "delivery tiles");
-});
+socket.onSensing( ( { self } ) => {
+    if ( ! self ) return;
+    const {id, name, x, y, score} = self;
+    me.id = id;
+    me.name = name;
+    if ( x != undefined ) me.x = x;
+    if ( y != undefined ) me.y = y;
+    me.score = score;
+} )
 
 /**
  * @type { Map< string, {id: string, carriedBy?: string, x:number, y:number, reward:number} > }
  */
 const parcels = new Map();
 
-/** Other agents currently perceived
- * @type { Map< string, {id:string, x:number, y:number} > } */
-const agents = new Map();
-
-/** Incremented at every sensing event, used to cache path computations */
-let sensingCount = 0;
-
-socket.onSensing((sensing) => {
-  sensingCount++;
-  // beliefs about parcels and agents are only what is currently perceived
-  parcels.clear();
-  for (const p of sensing.parcels) parcels.set(p.id, p);
-  agents.clear();
-  for (const a of sensing.agents) {
-    if (a.id == me.id || a.x === undefined || a.y === undefined) continue;
-    agents.set(a.id, { id: a.id, x: a.x, y: a.y });
-  }
-});
-
-/** @returns parcels I am carrying */
-const carried = () => Array.from(parcels.values()).filter((p) => p.carriedBy == me.id);
-
-/** @returns { Set<string> } tiles occupied by other agents (both tiles if moving) */
-function occupied() {
-  const tiles = new Set();
-  for (const a of agents.values()) {
-    tiles.add(key({ x: Math.floor(a.x), y: Math.floor(a.y) }));
-    tiles.add(key({ x: Math.ceil(a.x), y: Math.ceil(a.y) }));
-  }
-  return tiles;
-}
-
-/**
- * Breadth-first search over walkable tiles.
- * For every reachable tile: number of steps from the nearest source,
- * and the first move of a shortest path.
- * @param { {x:number, y:number}[] } sources
- * @param { Set<string> } blocked
- * @returns { Map< string, {steps:number, first?:Direction} > }
- */
-function bfs(sources, blocked = new Set()) {
-  /** @type { Map< string, {steps:number, first?:Direction} > } */
-  const found = new Map();
-  const queue = [];
-  for (const s of sources) {
-    found.set(key(s), { steps: 0 });
-    queue.push({ x: s.x, y: s.y });
-  }
-  while (queue.length) {
-    const tile = /** @type { {x:number, y:number} } */ (queue.shift());
-    const here = /** @type { {steps:number, first?:Direction} } */ (found.get(key(tile)));
-    for (const { direction, dx, dy } of MOVES) {
-      const next = { x: tile.x + dx, y: tile.y + dy };
-      const k = key(next);
-      if (found.has(k) || !walkable.has(k) || blocked.has(k)) continue;
-      found.set(k, { steps: here.steps + 1, first: here.first ?? direction });
-      queue.push(next);
+socket.onSensing( async ( sensing ) => {
+    // add or update perceived parcels
+    for (const p of sensing.parcels) {
+        parcels.set( p.id, p);
+    }
+    // forget parcels that are no longer perceived
+    const perceived_ids = new Set( sensing.parcels.map( p => p.id ) );
+    for ( const id of parcels.keys() ) {
+        if ( ! perceived_ids.has( id ) ) {
+            parcels.delete( id );
+        }
     }
   }
   return found;
@@ -292,31 +194,43 @@ socket.onSensing(optionsGeneration);
  * Intention revision loop
  */
 class IntentionRevision {
-  /** @type {IntentionDeliberation[]} */
-  #intention_queue = new Array();
-  get intention_queue() {
-    return this.#intention_queue;
-  }
 
-  async loop() {
-    while (true) {
-      // Consumes intention_queue if not empty
-      if (this.intention_queue.length > 0) {
-        // Current intention
-        const intention = this.intention_queue[0];
+    /** @type {IntentionDeliberation[]} */
+    #intention_queue = new Array();
+    get intention_queue () {
+        return this.#intention_queue;
+    }
 
-        // Is queued intention still valid? Do I still want to achieve it?
-        if (!valid(intention.predicate)) {
-          console.log("Skipping intention because no more valid", ...intention.predicate);
-        } else {
-          console.log("intentionRevision.loop", this.intention_queue.map((i) => i.predicate.join(" ")));
-          // Start achieving intention
-          await intention
-            .achieve()
-            // Catch eventual error and continue
-            .catch((error) => {
-              // console.log( 'Failed intention', ...intention.predicate, 'with error:', ...error )
-            });
+    async loop ( ) {
+        while ( true ) {
+            // Consumes intention_queue if not empty
+            if ( this.intention_queue.length > 0 ) {
+                console.log( 'intentionRevision.loop', this.intention_queue.map(i=>i.predicate) );
+            
+                // Current intention
+                const intention = this.intention_queue[0];
+                
+                // Is queued intention still valid? Do I still want to achieve it?
+                // TODO this hard-coded implementation is an example
+                let id = intention.predicate[2]
+                let p = parcels.get(id)
+                if ( p && p.carriedBy ) {
+                    console.log( 'Skipping intention because no more valid', intention.predicate )
+                }
+                else {
+                    // Start achieving intention
+                    await intention.achieve()
+                    // Catch eventual error and continue
+                    .catch( error => {
+                        // console.log( 'Failed intention', ...intention.predicate, 'with error:', ...error )
+                    } );
+                }
+
+                // Remove from the queue
+                this.intention_queue.shift();
+            }
+            // Postpone next iteration at setImmediate
+            await new Promise( res => setImmediate( res ) );
         }
 
         // Remove from the queue (also when skipped, otherwise the loop spins forever on it)
@@ -344,17 +258,21 @@ class IntentionRevision {
  * @extends { IntentionRevision }
  */
 class IntentionRevisionQueue extends IntentionRevision {
-  /**
-   * @param { [string, ...any] } predicate is in the form ['go_to', x, y]
-   */
-  async push(predicate) {
-    // Check if already queued
-    if (this.intention_queue.find((i) => same(i.predicate, predicate))) return; // intention is already queued
 
-    console.log("IntentionRevisionQueue.push", ...predicate);
-    const intention = new IntentionDeliberation(this, predicate);
-    this.intention_queue.push(intention);
-  }
+    /**
+     * @param { [string, ...any] } predicate is in the form ['go_to', x, y]
+     */
+    async push ( predicate ) {
+        
+        // Check if already queued
+        if ( this.intention_queue.find( (i) => i.predicate.join(' ') == predicate.join(' ') ) )
+            return; // intention is already queued
+
+        console.log( 'IntentionRevisionQueue.push', predicate );
+        const intention = new IntentionDeliberation( this, predicate );
+        this.intention_queue.push( intention );
+    }
+
 }
 
 /**
@@ -444,78 +362,88 @@ myAgent.loop();
  * IntentionDeliberation
  */
 class IntentionDeliberation {
-  // Plan currently used for achieving the desire
-  /** @type { Plan | undefined } */
-  #current_plan;
 
-  // This is used to stop the intentionDeliberation
-  #stopped = false;
-  get stopped() {
-    return this.#stopped;
-  }
-  stop() {
-    // this.log( 'stop intentionDeliberation', ...this.#predicate );
-    this.#stopped = true;
-    if (this.#current_plan) this.#current_plan.stop();
-  }
+    // Plan currently used for achieving the desire 
+    /** @type { Plan | undefined } */
+    #current_plan;
+    
+    // This is used to stop the intentionDeliberation
+    #stopped = false;
+    get stopped () {
+        return this.#stopped;
+    }
+    stop () {
+        // this.log( 'stop intentionDeliberation', ...this.#predicate );
+        this.#stopped = true;
+        if ( this.#current_plan)
+            this.#current_plan.stop();
+    }
 
-  /**
-   * #parent refers to caller
-   */
-  #parent;
+    /**
+     * #parent refers to caller
+     */
+    #parent;
 
-  /**
-   * Desire to be achieved, for example ['go_to', x, y]
-   * @type { [string, ...any] } predicate is in the form ['go_to', x, y]
-   */
-  #predicate;
-  get predicate() {
-    return this.#predicate;
-  }
+    /**
+     * Desire to be achieved, for example ['go_to', x, y]
+     * @type { [string, ...any] } predicate is in the form ['go_to', x, y]
+     */
+    #predicate;
+    get predicate () {
+        return this.#predicate;
+    }
 
-  /**
-   * @param { any } parent
-   * @param { [string, ...any] } predicate
-   */
-  constructor(parent, predicate) {
-    this.#parent = parent;
-    this.#predicate = predicate;
-  }
+    /**
+     * @param { IntentionRevision | PlanBase } parent 
+     * @param { [string, ...any] } predicate 
+     */
+    constructor ( parent, predicate ) {
+        this.#parent = parent;
+        this.#predicate = predicate;
+    }
 
-  /** @type { function(...any): void } */
-  log(...args) {
-    if (this.#parent && this.#parent.log) this.#parent.log("\t", ...args);
-    else console.log(...args);
-  }
+    /** @type { function(...any): void } */
+    log ( ...args ) {
+        if ( this.#parent && this.#parent.log )
+            this.#parent.log( '\t', ...args )
+        else
+            console.log( ...args )
+    }
 
-  #started = false;
-  /**
-   * Using the plan library to achieve an intention
-   * @returns { Promise<boolean> } the result of the plan execution
-   */
-  async achieve() {
-    // Cannot start twice
-    if (this.#started) return false;
-    else this.#started = true;
+    #started = false;
+    /**
+     * Using the plan library to achieve an intention
+     * @returns { Promise<boolean> } the result of the plan execution
+     */
+    async achieve () {
+        // Cannot start twice
+        if ( this.#started)
+            return false;
+        else
+            this.#started = true;
 
-    // Trying all plans in the library
-    for (const planClass of planLibrary) {
-      // if stopped then quit
-      if (this.stopped) throw ["stopped intention", ...this.predicate];
+        // Trying all plans in the library
+        for (const planClass of planLibrary) {
 
-      // if plan is 'statically' applicable
-      if (planClass.isApplicableTo(...this.predicate)) {
-        // plan is instantiated
-        this.#current_plan = new planClass(this.#parent);
-        this.log("achieving intention", ...this.predicate, "with plan", planClass.name);
-        // and plan is executed and result returned
-        try {
-          const plan_res = await this.#current_plan?.execute(...this.predicate);
-          this.log("succesful intention", ...this.predicate, "with plan", planClass.name, "with result:", plan_res);
-          return plan_res || false;
-          // or errors are caught so to continue with next plan
-        } catch (error) {
-          this.log("failed intention", ...this.predicate, "with plan", planClass.name, "with error:", error);
+            // if stopped then quit
+            if ( this.stopped ) throw [ 'stopped intention', ...this.predicate ];
+
+            // if plan is 'statically' applicable
+            if ( planClass.isApplicableTo( ...this.predicate ) ) {
+                // plan is instantiated
+                this.#current_plan = new planClass(this.#parent);
+                this.log('achieving intention', ...this.predicate, 'with plan', planClass.name);
+                // and plan is executed and result returned
+                try {
+                    const plan_res = await this.#current_plan?.execute( ...this.predicate );
+                    this.log( 'successful intention', ...this.predicate, 'with plan', planClass.name, 'with result:', plan_res );
+                    return plan_res || false;
+                // or errors are caught so to continue with next plan
+                } catch (error) {
+                    this.log( 'failed intention', ...this.predicate,'with plan', planClass.name, 'with error:', error );
+                }
+            }
+
         }
       }
     }
@@ -557,15 +485,32 @@ const planLibrary = [];
  * Resolves at the next sensing event
  * @returns { Promise<void> }
  */
-function nextSensing() {
-  return new Promise((res) => {
-    const listener = () => {
-      socket.off("sensing", listener);
-      res();
-    };
-    socket.onSensing(listener);
-  });
-}
+class PlanBase {
+
+    // This is used to stop the plan
+    #stopped = false;
+    stop () {
+        // this.log( 'stop plan' );
+        this.#stopped = true;
+        for ( const i of this.#sub_intentions ) {
+            i.stop();
+        }
+    }
+    get stopped () {
+        return this.#stopped;
+    }
+
+    /**
+     * #parent refers to caller
+     */
+    #parent;
+
+    /**
+     * @param { IntentionDeliberation } parent
+     */
+    constructor ( parent ) {
+        this.#parent = parent;
+    }
 
 /**
  * Move one step, update my position and the measured step duration
@@ -790,8 +735,58 @@ class BlindMove extends PlanBase {
       }
     }
 
-    return true;
-  }
+    /**
+     * @type { function( string, ...any ) : Promise<boolean> } 
+     */
+    async execute ( go_to, x, y ) {
+
+        while ( me.x != x || me.y != y ) {
+
+            if ( this.stopped ) throw ['stopped']; // if stopped then quit
+
+            let moved_horizontally;
+            let moved_vertically;
+            
+            // this.log('me', me, 'xy', x, y);
+
+            if ( x > me.x )
+                moved_horizontally = await socket.emitMove('right')
+                // status_x = await this.subIntention( 'go_to', {x: me.x+1, y: me.y} );
+            else if ( x < me.x )
+                moved_horizontally = await socket.emitMove('left')
+                // status_x = await this.subIntention( 'go_to', {x: me.x-1, y: me.y} );
+
+            if (moved_horizontally) {
+                me.x = moved_horizontally.x;
+                me.y = moved_horizontally.y;
+            }
+
+            if ( this.stopped ) throw ['stopped']; // if stopped then quit
+
+            if ( y > me.y )
+                moved_vertically = await socket.emitMove('up')
+                // status_x = await this.subIntention( 'go_to', {x: me.x, y: me.y+1} );
+            else if ( y < me.y )
+                moved_vertically = await socket.emitMove('down')
+                // status_x = await this.subIntention( 'go_to', {x: me.x, y: me.y-1} );
+
+            if (moved_vertically) {
+                me.x = moved_vertically.x;
+                me.y = moved_vertically.y;
+            }
+            
+            if ( ! moved_horizontally && ! moved_vertically) {
+                this.log('stuck');
+                throw 'stuck';
+            } else if ( me.x == x && me.y == y ) {
+                // this.log('target reached');
+            }
+            
+        }
+
+        return true;
+
+    }
 }
 
 // plan classes are added to plan library, tried in this order
